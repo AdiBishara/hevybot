@@ -66,10 +66,15 @@ go run ./cmd/sync
 - `/stats` — View all-time workout stats.
 - `/lastworkout` — View details of your latest workout.
 - `/musclegroup` — Select a muscle to see 1RM records.
+- `/backfill` — Re-import all historical workouts from the Hevy API.
+
+## Access Control
+
+By default the bot serves a single global dataset. Set `AUTHORIZED_CHAT_IDS` (comma-separated chat IDs) to restrict who can query your data. If left empty the bot is open to everyone and logs a startup warning.
 
 ## Development
 
-- Go 1.20+ required.
+- Go 1.25+ required (see `go.mod`).
 - Configuration and dependencies loaded using Go Modules.
 - Logging format configurable via `LOG_FORMAT` environment variable.
 

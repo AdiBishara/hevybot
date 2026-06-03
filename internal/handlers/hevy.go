@@ -2,18 +2,27 @@ package handlers
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
+	"time"
 
-	"github.com/yourusername/hevybot/internal/ai"
-	"github.com/yourusername/hevybot/internal/db"
-	"github.com/yourusername/hevybot/internal/models"
-	"github.com/yourusername/hevybot/internal/telegram"
+	"github.com/AdiBishara/hevybot/internal/ai"
+	"github.com/AdiBishara/hevybot/internal/db"
+	"github.com/AdiBishara/hevybot/internal/models"
+	"github.com/AdiBishara/hevybot/internal/telegram"
 )
+
+// hevyAPIClient is used to pull full workout details from the Hevy REST API.
+// A timeout is set so a slow upstream cannot hang the goroutine indefinitely.
+var hevyAPIClient = &http.Client{Timeout: 15 * time.Second}
 
 // HevyHandler groups all dependencies needed by Hevy webhook handlers.
 // Unexported fields are injected via NewHevyHandler — no globals.
@@ -47,6 +56,10 @@ func NewHevyHandler(logger *slog.Logger, webhookSecret, apiKey string, dbStore d
 // Phase 2: persist to Turso.
 // Phase 3: trigger Gemini coaching prompt.
 func (h *HevyHandler) HandleWorkoutEvent(w http.ResponseWriter, r *http.Request) {
+	// Cap the request body to guard against memory-exhaustion DoS.
+	const maxBodyBytes = 1 << 20 // 1 MiB
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+
 	// Read the raw body first for debugging
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -58,22 +71,25 @@ func (h *HevyHandler) HandleWorkoutEvent(w http.ResponseWriter, r *http.Request)
 	// 1. Signature Verification
 	if h.webhookSecret != "" {
 		received := r.Header.Get("X-Hevy-Signature")
-		// Temporarily skipping strict signature verification if mismatched just to capture payload
-		if received != h.webhookSecret {
-			h.logger.Warn("hevy: invalid webhook secret token", "received", received, "expected", h.webhookSecret)
+		if received == "" {
+			h.logger.Warn("hevy: missing X-Hevy-Signature header")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		mac := hmac.New(sha256.New, []byte(h.webhookSecret))
+		mac.Write(bodyBytes)
+		expectedMAC := hex.EncodeToString(mac.Sum(nil))
+
+		// Use constant-time comparison to prevent timing attacks
+		if !hmac.Equal([]byte(received), []byte(expectedMAC)) {
+			h.logger.Warn("hevy: invalid webhook signature")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
 		}
 	}
 
-	h.logger.Info("RAW HEVY WEBHOOK PAYLOAD", "payload", string(bodyBytes))
-
-	var event models.WorkoutEvent
-	if err := json.Unmarshal(bodyBytes, &event); err != nil {
-		h.logger.Error("hevy: failed to decode event", "error", err)
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return
-	}
-
-	h.logger.Info("hevy: RAW webhook payload", "body", string(bodyBytes))
+	h.logger.Debug("RAW HEVY WEBHOOK PAYLOAD", "payload", string(bodyBytes))
 
 	// The webhook only sends the ID. It's a "ping and pull" pattern.
 	var payload struct {
@@ -102,7 +118,7 @@ func (h *HevyHandler) HandleWorkoutEvent(w http.ResponseWriter, r *http.Request)
 	}
 	req.Header.Set("api-key", h.apiKey)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := hevyAPIClient.Do(req)
 	if err != nil {
 		h.logger.Error("hevy: failed to fetch workout from API", "error", err)
 		http.Error(w, "bad gateway", http.StatusBadGateway)
@@ -135,7 +151,7 @@ func (h *HevyHandler) HandleWorkoutEvent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	h.logger.Info("RAW HEVY API PAYLOAD", "payload", string(fetchedBytes))
+	h.logger.Debug("RAW HEVY API PAYLOAD", "payload", string(fetchedBytes))
 
 	// Unmarshal the fetched workout into our canonical struct
 	var workout models.HevyWorkout
@@ -155,22 +171,48 @@ func (h *HevyHandler) HandleWorkoutEvent(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// ── Phase 2: Persist to Turso ──
-	if err := h.dbStore.SaveWorkout(r.Context(), &workout); err != nil {
-		h.logger.Error("hevy: failed to save workout to db", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	h.logger.Info("hevy: workout saved to Turso", "workout_id", workout.ID)
-
-	// ── Phase 3: Gemini Coaching Feedback ──
-	// We run this in a goroutine so the webhook responds to Hevy instantly
+	// Move Phase 2 and Phase 3 into a background goroutine to evade Hevy's strict 5-second webhook timeout
+	// and the 10s chi middleware.Timeout limit.
 	go func(w *models.HevyWorkout) {
 		// Create a background context since the request context is cancelled when we return 200 OK
 		ctx := context.Background()
+		
+		// ── Phase 2: Persist to Turso ──
+		unifiedWorkout := w.ToUnified()
+		if err := h.dbStore.SaveWorkout(ctx, unifiedWorkout); err != nil {
+			h.logger.Error("hevy: failed to save workout to db", "error", err)
+			// Don't return, we still want to give AI feedback even if DB fails temporarily
+		} else {
+			h.logger.Info("hevy: unified workout saved to Turso", "workout_id", unifiedWorkout.ID)
+		}
+
+		// ── Phase 3: Gemini Coaching Feedback ──
 		h.logger.Info("hevy: analyzing workout with Gemini", "workout_id", w.ID)
 		
+		// Start Keep-Alive Ping
+		done := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			port := os.Getenv("PORT")
+			if port == "" {
+				port = "8080"
+			}
+			for {
+				select {
+				case <-ticker.C:
+					if resp, err := http.Get(fmt.Sprintf("http://localhost:%s/health", port)); err == nil {
+						resp.Body.Close()
+					}
+				case <-done:
+					return
+				}
+			}
+		}()
+
 		feedback, err := h.aiClient.GenerateCoachingFeedback(ctx, w)
+		close(done)
+		
 		if err != nil {
 			h.logger.Error("hevy: failed to generate AI feedback", "error", err)
 			return
@@ -181,7 +223,7 @@ func (h *HevyHandler) HandleWorkoutEvent(w http.ResponseWriter, r *http.Request)
 		// Append the list of exercises performed (Feature 3)
 		var b strings.Builder
 		b.WriteString(feedback)
-		b.WriteString("\n\n📝 <b>Exercises Performed:</b>\n")
+		b.WriteString("\n\n*Exercises Performed:*\n")
 		for _, ex := range w.Exercises {
 			b.WriteString(fmt.Sprintf("- %s\n", ex.Title))
 		}

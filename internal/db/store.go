@@ -6,12 +6,12 @@ import (
 	"fmt"
 
 	_ "github.com/tursodatabase/libsql-client-go/libsql"
-	"github.com/yourusername/hevybot/internal/models"
+	"github.com/AdiBishara/hevybot/internal/models"
 )
 
 // Store defines the interface for database operations.
 type Store interface {
-	SaveWorkout(ctx context.Context, w *models.HevyWorkout) error
+	SaveWorkout(ctx context.Context, w *models.UnifiedWorkout) error
 	DeleteWorkout(ctx context.Context, workoutID string) error
 	GetLastWorkoutDetailed(ctx context.Context) (*models.LastWorkoutStats, error)
 	GetRecentWorkoutsDetailed(ctx context.Context, limit int) ([]models.LastWorkoutStats, error)
@@ -39,8 +39,8 @@ func NewTursoStore(dbURL, authToken string) (Store, error) {
 	return &tursoStore{db: db}, nil
 }
 
-// SaveWorkout persists a full Hevy workout payload.
-func (s *tursoStore) SaveWorkout(ctx context.Context, w *models.HevyWorkout) error {
+// SaveWorkout persists a unified workout payload.
+func (s *tursoStore) SaveWorkout(ctx context.Context, w *models.UnifiedWorkout) error {
 	// Use a transaction to ensure all or nothing is saved
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -50,9 +50,11 @@ func (s *tursoStore) SaveWorkout(ctx context.Context, w *models.HevyWorkout) err
 
 	// 1. Upsert the Workout (ON CONFLICT REPLACE in case it was edited)
 	workoutQuery := `
-		INSERT INTO workouts (id, title, routine_id, start_time, end_time, updated_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO workouts (id, source_app, workout_type, title, routine_id, start_time, end_time, updated_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			source_app=excluded.source_app,
+			workout_type=excluded.workout_type,
 			title=excluded.title,
 			routine_id=excluded.routine_id,
 			start_time=excluded.start_time,
@@ -60,38 +62,55 @@ func (s *tursoStore) SaveWorkout(ctx context.Context, w *models.HevyWorkout) err
 			updated_at=excluded.updated_at
 	`
 	_, err = tx.ExecContext(ctx, workoutQuery,
-		w.ID, w.Title, w.RoutineID, w.StartTime, w.EndTime, w.UpdatedAt, w.CreatedAt,
+		w.ID, w.SourceApp, w.WorkoutType, w.Title, w.RoutineID, w.StartTime, w.EndTime, w.UpdatedAt, w.CreatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("insert workout: %w", err)
 	}
 
-	// 2. Delete existing exercises/sets for this workout (simplest way to handle an update)
-	if _, err := tx.ExecContext(ctx, "DELETE FROM exercises WHERE workout_id = ?", w.ID); err != nil {
-		return fmt.Errorf("delete old exercises: %w", err)
-	}
-
-	// 3. Insert Exercises & Sets
+	// 2. Upsert Exercises & Sets
 	for _, ex := range w.Exercises {
-		res, err := tx.ExecContext(ctx, `
+		// Use UPSERT to preserve local fields (like notes) if Hevy stops sending them.
+		var exID int64
+		err := tx.QueryRowContext(ctx, `
 			INSERT INTO exercises (workout_id, idx, title, notes, exercise_template_id, superset_id)
 			VALUES (?, ?, ?, ?, ?, ?)
-		`, w.ID, ex.Index, ex.Title, ex.Notes, ex.ExerciseTemplateID, ex.SupersetID)
+			ON CONFLICT(workout_id, idx) DO UPDATE SET
+				title=excluded.title,
+				exercise_template_id=excluded.exercise_template_id,
+				superset_id=excluded.superset_id
+			RETURNING id
+		`, w.ID, ex.Index, ex.Title, ex.Notes, ex.ExerciseTemplateID, ex.SupersetID).Scan(&exID)
 		if err != nil {
-			return fmt.Errorf("insert exercise: %w", err)
+			return fmt.Errorf("upsert exercise: %w", err)
 		}
-
-		exID, _ := res.LastInsertId()
 
 		for _, set := range ex.Sets {
 			_, err = tx.ExecContext(ctx, `
 				INSERT INTO sets (exercise_id, idx, set_type, weight_kg, reps, distance_meters, duration_seconds, rpe)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(exercise_id, idx) DO UPDATE SET
+					set_type=excluded.set_type,
+					weight_kg=excluded.weight_kg,
+					reps=excluded.reps,
+					distance_meters=excluded.distance_meters,
+					duration_seconds=excluded.duration_seconds,
+					rpe=excluded.rpe
 			`, exID, set.Index, set.Type, set.WeightKG, set.Reps, set.DistanceMeters, set.DurationSeconds, set.RPE)
 			if err != nil {
-				return fmt.Errorf("insert set: %w", err)
+				return fmt.Errorf("upsert set: %w", err)
 			}
 		}
+		
+		// Clean up any trailing sets that might have been deleted
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sets WHERE exercise_id = ? AND idx >= ?", exID, len(ex.Sets)); err != nil {
+			return fmt.Errorf("cleanup sets: %w", err)
+		}
+	}
+
+	// Clean up any trailing exercises that might have been deleted
+	if _, err := tx.ExecContext(ctx, "DELETE FROM exercises WHERE workout_id = ? AND idx >= ?", w.ID, len(w.Exercises)); err != nil {
+		return fmt.Errorf("cleanup exercises: %w", err)
 	}
 
 	return tx.Commit()
@@ -271,8 +290,10 @@ func (s *tursoStore) GetMuscleGroup1RM(ctx context.Context, muscle string) ([]mo
 		return nil, fmt.Errorf("unknown muscle group: %s", muscle)
 	}
 
+	// Filter reps <= 15 for 1RM calculation to prevent Epley formula from overstating strength on high-rep sets.
+	// But still capture max_weight regardless of reps.
 	query := `SELECT e.title, 
-	          MAX(CASE WHEN s.reps <= 15 THEN s.weight_kg * (1.0 + (s.reps / 30.0)) ELSE s.weight_kg END) as one_rm,
+	          MAX(CASE WHEN s.reps <= 15 THEN s.weight_kg * (1.0 + (s.reps / 30.0)) ELSE NULL END) as one_rm,
 	          MAX(s.weight_kg) as max_weight 
 	          FROM sets s JOIN exercises e ON s.exercise_id = e.id 
 	          WHERE s.weight_kg IS NOT NULL AND s.reps IS NOT NULL AND (`

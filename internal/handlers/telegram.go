@@ -2,18 +2,28 @@ package handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
-	"github.com/yourusername/hevybot/internal/ai"
-	"github.com/yourusername/hevybot/internal/db"
-	"github.com/yourusername/hevybot/internal/models"
-	"github.com/yourusername/hevybot/internal/telegram"
+	"github.com/AdiBishara/hevybot/internal/ai"
+	"github.com/AdiBishara/hevybot/internal/ai/prompts"
+	"github.com/AdiBishara/hevybot/internal/db"
+	"github.com/AdiBishara/hevybot/internal/models"
+	"github.com/AdiBishara/hevybot/internal/sync"
+	"github.com/AdiBishara/hevybot/internal/telegram"
 )
+
+type tgJob struct {
+	ctx    context.Context
+	chatID int64
+	cmd    string
+}
 
 // TelegramHandler groups all dependencies needed by Telegram webhook handlers.
 type TelegramHandler struct {
@@ -23,31 +33,60 @@ type TelegramHandler struct {
 	dbStore       db.Store
 	aiClient      ai.Client
 	apiKey        string
+	authorized    map[int64]bool
+	jobQueue      chan tgJob
 }
 
 // NewTelegramHandler constructs a TelegramHandler with its dependencies.
-func NewTelegramHandler(logger *slog.Logger, webhookSecret string, tgClient telegram.Client, dbStore db.Store, aiClient ai.Client, apiKey string) *TelegramHandler {
-	return &TelegramHandler{
+// authorizedChatIDs restricts who can use the bot; an empty/nil slice leaves it open to all.
+func NewTelegramHandler(logger *slog.Logger, webhookSecret string, tgClient telegram.Client, dbStore db.Store, aiClient ai.Client, apiKey string, authorizedChatIDs []int64) *TelegramHandler {
+	authorized := make(map[int64]bool, len(authorizedChatIDs))
+	for _, id := range authorizedChatIDs {
+		authorized[id] = true
+	}
+	if len(authorized) == 0 {
+		logger.Warn("telegram: no AUTHORIZED_CHAT_IDS configured — bot is open to ALL users (set AUTHORIZED_CHAT_IDS to restrict access)")
+	}
+
+	h := &TelegramHandler{
 		logger:        logger,
 		webhookSecret: webhookSecret,
 		tgClient:      tgClient,
 		dbStore:       dbStore,
 		aiClient:      aiClient,
 		apiKey:        apiKey,
+		authorized:    authorized,
+		jobQueue:      make(chan tgJob, 100),
+	}
+	go h.startWorker()
+	return h
+}
+
+// isAuthorized reports whether the given chat may use the bot.
+// When no allowlist is configured the bot is open to everyone.
+func (h *TelegramHandler) isAuthorized(chatID int64) bool {
+	if len(h.authorized) == 0 {
+		return true
+	}
+	return h.authorized[chatID]
+}
+
+func (h *TelegramHandler) startWorker() {
+	h.logger.Info("starting telegram throttling worker queue")
+	for job := range h.jobQueue {
+		h.logger.Info("worker picked up job", "chat_id", job.chatID)
+		h.routeCommand(job.ctx, job.chatID, job.cmd)
+		// Strict throttling: wait 12 seconds between jobs to enforce 5 Requests-Per-Minute limit
+		// (5 RPM = 1 request per 12 seconds)
+		time.Sleep(12 * time.Second)
 	}
 }
 
-// HandleUpdate handles POST /webhooks/telegram.
-// Telegram POSTs a TelegramUpdate for every message, command, or callback.
-//
-// Phase 1 (current): validate shape, log, return 200.
-// Phase 2: route commands (/stats, /lastworkout) against Turso data.
-// Phase 3: forward free-text questions to Gemini.
 func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
-	// ── Secret-token validation (Telegram sends X-Telegram-Bot-Api-Secret-Token header) ──
 	if h.webhookSecret != "" {
 		received := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-		if received != h.webhookSecret {
+		// Constant-time comparison to avoid leaking the secret via timing.
+		if subtle.ConstantTimeCompare([]byte(received), []byte(h.webhookSecret)) != 1 {
 			h.logger.Warn("telegram: invalid webhook secret token")
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -61,8 +100,12 @@ func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Handle Callback Queries (Button clicks)
 	if update.CallbackQuery != nil {
+		if update.CallbackQuery.From != nil && !h.isAuthorized(update.CallbackQuery.From.ID) {
+			h.logger.Warn("telegram: rejected callback from unauthorized chat", "chat_id", update.CallbackQuery.From.ID)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		ctx := context.Background()
 		go h.handleCallbackQuery(ctx, update.CallbackQuery)
 		w.WriteHeader(http.StatusOK)
@@ -70,7 +113,12 @@ func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if update.Message == nil {
-		// Telegram sends non-message updates (e.g., edited_message).
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if !h.isAuthorized(update.Message.Chat.ID) {
+		h.logger.Warn("telegram: rejected message from unauthorized chat", "chat_id", update.Message.Chat.ID)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -79,228 +127,247 @@ func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		"update_id", update.UpdateID,
 		"chat_id", update.Message.Chat.ID,
 		"text", update.Message.Text,
+		"has_video", update.Message.Video != nil,
 	)
 
-	// ── Phase 2/3/4/5: Route commands & callbacks ──
-	ctx := context.Background() // Use background context for async processing if needed, or request context
-
-	text := strings.TrimSpace(update.Message.Text)
 	chatID := update.Message.Chat.ID
 
-	// If no text (e.g. sticker, photo), ignore
+	// Telegram bots can only download files up to 20 MB via getFile.
+	const maxVideoBytes = 20 * 1024 * 1024
+
+	if update.Message.Video != nil {
+		if update.Message.Video.FileSize > maxVideoBytes {
+			go h.tgClient.SendMessage(context.Background(), chatID, "That video is larger than 20MB, which is the limit I can download. Please send a shorter clip.")
+		} else {
+			go h.handleVideoFormCheck(context.Background(), chatID, update.Message.Video.FileID)
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if update.Message.Document != nil && strings.HasPrefix(update.Message.Document.MimeType, "video/") {
+		if update.Message.Document.FileSize > maxVideoBytes {
+			go h.tgClient.SendMessage(context.Background(), chatID, "That video is larger than 20MB, which is the limit I can download. Please send a shorter clip.")
+		} else {
+			go h.handleVideoFormCheck(context.Background(), chatID, update.Message.Document.FileID)
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	text := strings.TrimSpace(update.Message.Text)
+
 	if text == "" {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	go func(chat int64, cmd string) {
-		switch {
-		case strings.HasPrefix(cmd, "/start"):
-			h.tgClient.SendMessage(ctx, chat, "Welcome to HevyBot! Your workout data is actively syncing.\n\nTry /stats or /lastworkout, or ask me a fitness question!")
-
-		case strings.HasPrefix(cmd, "/stats"):
-			stats, err := h.dbStore.GetStats(ctx)
-			if err != nil {
-				h.logger.Error("failed to get stats", "error", err)
-				h.tgClient.SendMessage(ctx, chat, "Sorry, I couldn't fetch your stats right now.")
-				return
-			}
-			
-			var b strings.Builder
-			b.WriteString(fmt.Sprintf("📊 <b>Lifetime Stats</b>\n\nTotal Workouts: <b>%d</b>\nTotal Volume: <b>%.1f kg</b>\n\n", stats.TotalWorkouts, stats.TotalVolume))
-			b.WriteString("💪 <b>Muscle Group Training Frequency:</b>\n")
-			for muscle, count := range stats.MuscleCounts {
-				if count > 0 {
-					b.WriteString(fmt.Sprintf("- %s: %d exercises logged\n", muscle, count))
-				}
-			}
-			h.tgClient.SendMessage(ctx, chat, b.String())
-
-		case strings.HasPrefix(cmd, "/backfill"):
-			h.tgClient.SendMessage(ctx, chat, "⏳ Starting historical backfill... this might take a minute.")
-			client := &http.Client{Timeout: 10 * time.Second}
-			page := 1
-			totalSynced := 0
-			
-			// Simple paginated response struct for Hevy
-			type paginatedResponse struct {
-				Workouts []models.HevyWorkout `json:"workouts"`
-			}
-			
-			for {
-				url := fmt.Sprintf("https://api.hevyapp.com/v1/workouts?page=%d&pageSize=10", page)
-				req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
-				req.Header.Set("api-key", h.apiKey)
-				req.Header.Set("accept", "application/json")
-				
-				resp, err := client.Do(req)
-				if err != nil || resp.StatusCode != http.StatusOK {
-					h.logger.Error("backfill api failed", "error", err)
-					break
-				}
-				
-				var payload paginatedResponse
-				json.NewDecoder(resp.Body).Decode(&payload)
-				resp.Body.Close()
-				
-				if len(payload.Workouts) == 0 {
-					break
-				}
-				
-				for _, w := range payload.Workouts {
-					if err := h.dbStore.SaveWorkout(ctx, &w); err == nil {
-						totalSynced++
-					}
-				}
-				
-				page++
-				time.Sleep(1 * time.Second) // rate limit
-			}
-			h.tgClient.SendMessage(ctx, chat, fmt.Sprintf("✅ Backfill complete! Synced %d historical workouts.", totalSynced))
-
-		case strings.HasPrefix(cmd, "/lastworkout"):
-			stats, err := h.dbStore.GetLastWorkoutDetailed(ctx)
-			if err != nil {
-				h.logger.Error("failed to get last workout", "error", err)
-				h.tgClient.SendMessage(ctx, chat, "Sorry, I couldn't fetch your last workout.")
-				return
-			}
-			if stats == nil {
-				h.tgClient.SendMessage(ctx, chat, "You haven't logged any workouts yet!")
-				return
-			}
-
-			var b strings.Builder
-			b.WriteString(fmt.Sprintf("🏋️‍♂️ <b>Last Workout: %s</b>\n", stats.Title))
-			b.WriteString(fmt.Sprintf("📅 Date: %s\n", stats.StartTime))
-			b.WriteString(fmt.Sprintf("📊 Volume: <b>%.1f kg</b>\n", stats.Volume))
-			b.WriteString(fmt.Sprintf("🔢 Sets: %d\n\n", stats.Sets))
-			b.WriteString("📝 <b>Exercises Performed:</b>\n")
-			for _, ex := range stats.Exercises {
-				b.WriteString(fmt.Sprintf("- %s\n", ex))
-			}
-
-			// Generate AI Suggestion for the next workout
-			aiPrompt := fmt.Sprintf("The user just requested their last workout stats. Here they are:\nVolume: %.1f kg\nSets: %d\nExercises: %s\n\nWrite a highly specific 2-sentence motivational suggestion for their NEXT workout. You MUST analyze the specific weights and reps they performed, and explicitly suggest an exact number of kilograms to add or exact rep range to aim for in their next session based on standard progressive overload principles. Be concise, mathematical, and conversational.", stats.Volume, stats.Sets, strings.Join(stats.Exercises, ", "))
-			suggestion, aiErr := h.aiClient.Chat(ctx, aiPrompt)
-			if aiErr == nil && suggestion != "" {
-				b.WriteString("\n🤖 <b>Coach's Suggestion for Next Time:</b>\n")
-				b.WriteString(suggestion)
-			}
-
-			h.tgClient.SendMessage(ctx, chat, b.String())
-
-		case strings.HasPrefix(cmd, "/musclegroup"):
-			keyboard := map[string]interface{}{
-				"inline_keyboard": [][]map[string]string{
-					{
-						{"text": "Chest", "callback_data": "muscle:Chest"},
-						{"text": "Back", "callback_data": "muscle:Back"},
-					},
-					{
-						{"text": "Legs", "callback_data": "muscle:Legs"},
-						{"text": "Arms", "callback_data": "muscle:Arms"},
-					},
-					{
-						{"text": "Shoulders", "callback_data": "muscle:Shoulders"},
-						{"text": "Core", "callback_data": "muscle:Core"},
-					},
-				},
-			}
-			h.tgClient.SendKeyboard(ctx, chat, "Select a muscle group to view your total lifetime volume:", keyboard)
-
-		default:
-			h.logger.Info("routing free text to intent classifier", "text", cmd)
-
-			// Step 1: Classify Intent
-			intent, err := h.aiClient.ClassifyIntent(ctx, cmd)
-			if err != nil {
-				h.logger.Error("failed to classify intent", "error", err)
-				intent = "GENERAL" // fallback
-			}
-			h.logger.Info("intent classified", "intent", intent)
-
-			var prompt strings.Builder
-
-			// Step 2: Route based on intent
-			switch intent {
-			case "ROUTINE_GEN", "AUDIBLE":
-				recentWorkouts, _ := h.dbStore.GetRecentWorkoutsDetailed(ctx, 10)
-				prompt.WriteString("You are an elite fitness AI coach. ")
-				if intent == "ROUTINE_GEN" {
-					prompt.WriteString("The user is asking you to generate a completely new custom workout routine.\n\n")
-				} else {
-					prompt.WriteString("The user is requesting an 'audible' (a routine tweak or exercise swap).\n\n")
-				}
-				
-				prompt.WriteString("To help you give highly personalized advice, here is their recent workout history, including the heaviest weight they lifted for each exercise:\n")
-				if len(recentWorkouts) > 0 {
-					for _, w := range recentWorkouts {
-						prompt.WriteString(fmt.Sprintf("- %s (%s): %s\n", w.Title, w.StartTime, strings.Join(w.Exercises, ", ")))
-					}
-				} else {
-					prompt.WriteString("(No recent workouts found in database)\n")
-				}
-
-				prompt.WriteString("\nCRITICAL INSTRUCTIONS:\n")
-				if intent == "ROUTINE_GEN" {
-					prompt.WriteString("1. Generate EXACTLY what the user asks for. If they ask for a 15-minute warmup, a single workout, or a specific mobility target, ONLY provide that. DO NOT tack on unsolicited multi-day splits.\n")
-					prompt.WriteString("2. If they ask for mobility or warmup, identify the specific region they want to target and tailor the routine to that region.\n")
-					prompt.WriteString("3. If they DO ask for a full multi-day routine, generate a beautifully formatted day-by-day structured plan (e.g. Day 1: Push, Day 2: Pull, etc.).\n")
-					prompt.WriteString("4. You MUST suggest specific starting weights for them by mathematically estimating it based on their max weights from their history (only applicable for weighted exercises).\n")
-				} else {
-					prompt.WriteString("1. If suggesting a replacement exercise, you MUST explicitly state whether your suggested replacement is a 'Compound' or 'Isolation' movement.\n")
-					prompt.WriteString("2. You MUST suggest a specific starting working weight for the replacement exercise by mathematically estimating it based on their history.\n")
-				}
-
-			case "ANALYTICS":
-				stats, _ := h.dbStore.GetStats(ctx)
-				prompt.WriteString("You are an elite fitness AI data analyst. The user is asking about their progress or strength.\n\n")
-				prompt.WriteString("Here is their complete lifetime data:\n")
-				if stats != nil {
-					prompt.WriteString(fmt.Sprintf("Total Workouts: %d\nTotal Volume: %.1f kg\n", stats.TotalWorkouts, stats.TotalVolume))
-					for m, c := range stats.MuscleCounts {
-						if c > 0 {
-							prompt.WriteString(fmt.Sprintf("- %s exercises logged: %d\n", m, c))
-						}
-					}
-				}
-				prompt.WriteString("\nCRITICAL INSTRUCTIONS:\n1. Provide a detailed, brutally honest analysis of their data.\n2. Point out muscle imbalances (e.g., if Chest is 100 but Legs is 5).")
-
-			case "FORM_CHECK":
-				prompt.WriteString("You are an elite fitness AI coach. The user is asking about exercise form or technique.\n")
-				prompt.WriteString("CRITICAL INSTRUCTIONS:\n1. Break down the movement into 3 clear steps.\n2. Warn them about the most common injury risk for this exercise.")
-
-			case "NUTRITION":
-				prompt.WriteString("You are an elite sports nutritionist. The user is asking about diet, macros, or supplements.\n")
-				prompt.WriteString("CRITICAL INSTRUCTIONS:\n1. Be concise and scientific.\n2. Do not use generic disclaimers like 'consult a doctor', just give them the facts.")
-
-			case "MOTIVATION":
-				prompt.WriteString("You are an intense, high-energy strength coach (channel the energy of Ronnie Coleman or David Goggins).\n")
-				prompt.WriteString("CRITICAL INSTRUCTIONS:\n1. Hype the user up.\n2. Use intense, motivating language. Do not be polite.")
-
-			default:
-				prompt.WriteString("You are a knowledgeable fitness AI coach. Answer the user's fitness question directly and concisely.")
-			}
-
-			prompt.WriteString("\n\nUser's Message: " + cmd)
-			
-			h.logger.Info("sending generated prompt to gemini chat", "intent", intent, "prompt_length", len(prompt.String()))
-
-			response, err := h.aiClient.Chat(ctx, prompt.String())
-			
-			h.logger.Info("received response from gemini chat", "error_present", err != nil, "response_length", len(response))
-			
-			if err != nil {
-				h.logger.Error("failed to generate answer from gemini", "error", err)
-				h.tgClient.SendMessage(ctx, chat, "I'm having trouble thinking right now. Try again later.")
-				return
-			}
-			h.tgClient.SendMessage(ctx, chat, response)
-		}
-	}(chatID, text)
-
+	// Push text messages to the background queue to prevent 429 quota crashes.
+	// Non-blocking: if the queue is full we tell the user instead of holding the
+	// HTTP request open until the middleware timeout fires.
+	select {
+	case h.jobQueue <- tgJob{ctx: context.Background(), chatID: chatID, cmd: text}:
+	default:
+		h.logger.Warn("telegram: job queue full, dropping request", "chat_id", chatID)
+		go h.tgClient.SendMessage(context.Background(), chatID, "I'm a bit busy right now — please try again in a moment.")
+	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *TelegramHandler) routeCommand(ctx context.Context, chatID int64, cmd string) {
+	switch {
+	case strings.HasPrefix(cmd, "/start"):
+		h.handleStart(ctx, chatID)
+	case strings.HasPrefix(cmd, "/stats"):
+		h.handleStats(ctx, chatID)
+	case strings.HasPrefix(cmd, "/backfill"):
+		h.handleBackfill(ctx, chatID)
+	case strings.HasPrefix(cmd, "/lastworkout"):
+		h.handleLastWorkout(ctx, chatID)
+	case strings.HasPrefix(cmd, "/musclegroup"):
+		h.handleMuscleGroup(ctx, chatID)
+	default:
+		h.handleFreeText(ctx, chatID, cmd)
+	}
+}
+
+func (h *TelegramHandler) handleStart(ctx context.Context, chatID int64) {
+	h.tgClient.SendMessage(ctx, chatID, "Welcome to HevyBot! Your workout data is actively syncing.\n\nTry /stats or /lastworkout, or ask me a fitness question!")
+}
+
+func (h *TelegramHandler) handleStats(ctx context.Context, chatID int64) {
+	stats, err := h.dbStore.GetStats(ctx)
+	if err != nil {
+		h.logger.Error("failed to get stats", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "Sorry, I couldn't fetch your stats right now.")
+		return
+	}
+	
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("*Lifetime Stats*\n\nTotal Workouts: *%d*\nTotal Volume: *%.1f kg*\n\n", stats.TotalWorkouts, stats.TotalVolume))
+	b.WriteString("*Muscle Group Training Frequency:*\n")
+	for muscle, count := range stats.MuscleCounts {
+		if count > 0 {
+			b.WriteString(fmt.Sprintf("- %s: %d exercises logged\n", muscle, count))
+		}
+	}
+	h.tgClient.SendMessage(ctx, chatID, b.String())
+}
+
+func (h *TelegramHandler) handleBackfill(ctx context.Context, chatID int64) {
+	h.tgClient.SendMessage(ctx, chatID, "Starting historical backfill... this might take a minute.")
+	totalSynced, err := sync.HevyBackfill(ctx, h.logger, h.apiKey, h.dbStore)
+	if err != nil {
+		h.logger.Error("backfill failed", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "Backfill encountered an error. Check logs for details.")
+	} else {
+		h.tgClient.SendMessage(ctx, chatID, fmt.Sprintf("Backfill complete! Synced %d historical workouts.", totalSynced))
+	}
+}
+
+func (h *TelegramHandler) handleLastWorkout(ctx context.Context, chatID int64) {
+	stats, err := h.dbStore.GetLastWorkoutDetailed(ctx)
+	if err != nil {
+		h.logger.Error("failed to get last workout", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "Sorry, I couldn't fetch your last workout.")
+		return
+	}
+	if stats == nil {
+		h.tgClient.SendMessage(ctx, chatID, "You haven't logged any workouts yet!")
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("*Last Workout: %s*\n", stats.Title))
+	b.WriteString(fmt.Sprintf("Date: %s\n", stats.StartTime))
+	b.WriteString(fmt.Sprintf("Volume: *%.1f kg*\n", stats.Volume))
+	b.WriteString(fmt.Sprintf("Sets: %d\n\n", stats.Sets))
+	b.WriteString("*Exercises Performed:*\n")
+	for _, ex := range stats.Exercises {
+		b.WriteString(fmt.Sprintf("- %s\n", ex))
+	}
+
+	aiPrompt := fmt.Sprintf(prompts.NextWorkoutSuggestion, stats.Volume, stats.Sets, strings.Join(stats.Exercises, ", "))
+	suggestion, aiErr := h.aiClient.Chat(ctx, aiPrompt)
+	if aiErr == nil && suggestion != "" {
+		b.WriteString("\n*Coach's Suggestion for Next Time:*\n")
+		b.WriteString(suggestion)
+	}
+
+	h.tgClient.SendMessage(ctx, chatID, b.String())
+}
+
+func (h *TelegramHandler) handleMuscleGroup(ctx context.Context, chatID int64) {
+	keyboard := map[string]interface{}{
+		"inline_keyboard": [][]map[string]string{
+			{
+				{"text": "Chest", "callback_data": "muscle:Chest"},
+				{"text": "Back", "callback_data": "muscle:Back"},
+			},
+			{
+				{"text": "Legs", "callback_data": "muscle:Legs"},
+				{"text": "Arms", "callback_data": "muscle:Arms"},
+			},
+			{
+				{"text": "Shoulders", "callback_data": "muscle:Shoulders"},
+				{"text": "Core", "callback_data": "muscle:Core"},
+			},
+		},
+	}
+	h.tgClient.SendKeyboard(ctx, chatID, "Select a muscle group to view your total lifetime volume:", keyboard)
+}
+
+func (h *TelegramHandler) handleFreeText(ctx context.Context, chatID int64, cmd string) {
+	h.logger.Info("routing free text to intent classifier", "text", cmd)
+
+	intent, err := h.aiClient.ClassifyIntent(ctx, cmd)
+	if err != nil {
+		h.logger.Error("failed to classify intent", "error", err)
+		intent = "GENERAL"
+	}
+	h.logger.Info("intent classified", "intent", intent)
+
+	var prompt string
+	switch intent {
+	case "ROUTINE_GEN":
+		recentWorkouts, _ := h.dbStore.GetRecentWorkoutsDetailed(ctx, 10)
+		var hist strings.Builder
+		if len(recentWorkouts) > 0 {
+			for _, w := range recentWorkouts {
+				hist.WriteString(fmt.Sprintf("- %s (%s): %s\n", w.Title, w.StartTime, strings.Join(w.Exercises, ", ")))
+			}
+		} else {
+			hist.WriteString("(No recent workouts found in database)\n")
+		}
+		prompt = fmt.Sprintf(prompts.SystemRoutineGen, hist.String())
+	case "AUDIBLE":
+		recentWorkouts, _ := h.dbStore.GetRecentWorkoutsDetailed(ctx, 10)
+		var hist strings.Builder
+		if len(recentWorkouts) > 0 {
+			for _, w := range recentWorkouts {
+				hist.WriteString(fmt.Sprintf("- %s (%s): %s\n", w.Title, w.StartTime, strings.Join(w.Exercises, ", ")))
+			}
+		} else {
+			hist.WriteString("(No recent workouts found in database)\n")
+		}
+		prompt = fmt.Sprintf(prompts.SystemAudible, hist.String())
+	case "ANALYTICS":
+		stats, _ := h.dbStore.GetStats(ctx)
+		var hist strings.Builder
+		if stats != nil {
+			hist.WriteString(fmt.Sprintf("Total Workouts: %d\nTotal Volume: %.1f kg\n", stats.TotalWorkouts, stats.TotalVolume))
+			for m, c := range stats.MuscleCounts {
+				if c > 0 {
+					hist.WriteString(fmt.Sprintf("- %s exercises logged: %d\n", m, c))
+				}
+			}
+		}
+		prompt = fmt.Sprintf(prompts.SystemAnalytics, hist.String())
+	case "FORM_CHECK":
+		prompt = prompts.SystemFormCheck
+	case "NUTRITION":
+		prompt = prompts.SystemNutrition
+	case "MOTIVATION":
+		prompt = prompts.SystemMotivation
+	default:
+		prompt = prompts.SystemGeneral
+	}
+
+	prompt += "\n\nUser's Message: " + cmd
+	
+	h.logger.Info("sending generated prompt to gemini chat", "intent", intent, "prompt_length", len(prompt))
+
+	done := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		port := os.Getenv("PORT")
+		if port == "" {
+			port = "8080"
+		}
+		for {
+			select {
+			case <-ticker.C:
+				if resp, err := http.Get(fmt.Sprintf("http://localhost:%s/health", port)); err == nil {
+					resp.Body.Close()
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+
+	response, err := h.aiClient.Chat(ctx, prompt)
+	close(done)
+	
+	h.logger.Info("received response from gemini chat", "error_present", err != nil, "response_length", len(response))
+	
+	if err != nil {
+		h.logger.Error("failed to generate answer from gemini", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "I'm having trouble thinking right now. Try again later.")
+		return
+	}
+	h.tgClient.SendMessage(ctx, chatID, response)
 }
 
 func (h *TelegramHandler) handleCallbackQuery(ctx context.Context, cb *models.TelegramCallbackQuery) {
@@ -311,12 +378,10 @@ func (h *TelegramHandler) handleCallbackQuery(ctx context.Context, cb *models.Te
 		return
 	}
 
-	// Stop the loading spinner on the user's phone
 	if err := h.tgClient.AnswerCallbackQuery(ctx, cb.ID); err != nil {
 		h.logger.Error("failed to answer callback query", "error", err)
 	}
 
-	// Always safely use From.ID since the original Message might be nil
 	chatID := cb.From.ID
 
 	if strings.HasPrefix(cb.Data, "muscle:") {
@@ -329,16 +394,57 @@ func (h *TelegramHandler) handleCallbackQuery(ctx context.Context, cb *models.Te
 		}
 
 		if len(rms) == 0 {
-			h.tgClient.SendMessage(ctx, chatID, fmt.Sprintf("💪 <b>%s 1RM Records</b>\n\nYou haven't logged any %s exercises yet!", muscle, muscle))
+			h.tgClient.SendMessage(ctx, chatID, fmt.Sprintf("*%s 1RM Records*\n\nYou haven't logged any %s exercises yet!", muscle, muscle))
 			return
 		}
 
 		var b strings.Builder
-		b.WriteString(fmt.Sprintf("💪 <b>%s 1RM Records</b>\n\n", muscle))
+		b.WriteString(fmt.Sprintf("*%s 1RM Records*\n\n", muscle))
 		for _, rm := range rms {
-			b.WriteString(fmt.Sprintf("• %s: <b>%.1f kg</b> (1RM) | <b>%.1f kg</b> (Max)\n", rm.Title, rm.OneRM, rm.MaxWeight))
+			b.WriteString(fmt.Sprintf("• %s: *%.1f kg* (1RM) | *%.1f kg* (Max)\n", rm.Title, rm.OneRM, rm.MaxWeight))
 		}
 
 		h.tgClient.SendMessage(ctx, chatID, b.String())
 	}
+}
+
+func (h *TelegramHandler) handleVideoFormCheck(ctx context.Context, chatID int64, fileID string) {
+	h.tgClient.SendMessage(ctx, chatID, "Downloading video from Telegram...")
+	
+	// Get file path from Telegram
+	filePath, err := h.tgClient.GetFileURL(ctx, fileID)
+	if err != nil {
+		h.logger.Error("failed to get file url", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "Failed to fetch video from Telegram.")
+		return
+	}
+
+	// Stream video directly from Telegram to Gemini (no full buffer in memory)
+	videoStream, videoSize, err := h.tgClient.DownloadFile(ctx, filePath)
+	if err != nil {
+		h.logger.Error("failed to download video", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "Failed to download the video. Is it larger than 20MB?")
+		return
+	}
+	defer videoStream.Close()
+
+	h.tgClient.SendMessage(ctx, chatID, "Streaming video to AI for analysis (this takes ~15 seconds)...")
+
+	// Upload to Gemini — bytes flow straight from the Telegram stream
+	fileURI, err := h.aiClient.UploadVideo(ctx, videoStream, videoSize)
+	if err != nil {
+		h.logger.Error("failed to upload video to gemini", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "Failed to process video with AI.")
+		return
+	}
+
+	// Analyze Form
+	feedback, err := h.aiClient.AnalyzeForm(ctx, fileURI)
+	if err != nil {
+		h.logger.Error("failed to analyze form", "error", err)
+		h.tgClient.SendMessage(ctx, chatID, "Failed to generate form feedback.")
+		return
+	}
+
+	h.tgClient.SendMessage(ctx, chatID, "*Form Check Complete:*\n\n"+feedback)
 }

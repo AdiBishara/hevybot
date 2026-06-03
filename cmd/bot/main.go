@@ -12,16 +12,20 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/joho/godotenv"
 
-	"github.com/yourusername/hevybot/internal/ai"
-	"github.com/yourusername/hevybot/internal/config"
-	"github.com/yourusername/hevybot/internal/db"
-	"github.com/yourusername/hevybot/internal/handlers"
-	"github.com/yourusername/hevybot/internal/models"
-	"github.com/yourusername/hevybot/internal/telegram"
+	"github.com/AdiBishara/hevybot/internal/ai"
+	"github.com/AdiBishara/hevybot/internal/config"
+	"github.com/AdiBishara/hevybot/internal/db"
+	"github.com/AdiBishara/hevybot/internal/handlers"
+	"github.com/AdiBishara/hevybot/internal/models"
+	"github.com/AdiBishara/hevybot/internal/telegram"
 )
 
 func main() {
+	// Attempt to load .env file for local development (will silently ignore if not found on Koyeb)
+	_ = godotenv.Load()
+
 	// ── Structured logger (JSON in production, text locally via LOG_FORMAT=text) ──
 	logger := newLogger()
 
@@ -60,7 +64,7 @@ func main() {
 
 	// ── Instantiate handlers (inject dependencies as they are added per phase) ──
 	hevyH := handlers.NewHevyHandler(logger, cfg.HevyWebhookSecret, cfg.HevyAPIKey, store, aiClient, tgClient, cfg.TelegramChatID)
-	telegramH := handlers.NewTelegramHandler(logger, cfg.TelegramWebhookSecret, tgClient, store, aiClient, cfg.HevyAPIKey)
+	telegramH := handlers.NewTelegramHandler(logger, cfg.TelegramWebhookSecret, tgClient, store, aiClient, cfg.HevyAPIKey, cfg.AuthorizedChatIDs)
 
 	// ── Router ──
 	r := chi.NewRouter()

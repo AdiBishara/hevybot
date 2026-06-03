@@ -1,0 +1,13 @@
+.env
+*.env
+.git
+.gitignore
+GO_files/
+*.docx
+*.pdf
+bot
+bot.exe
+/bin/
+.DS_Store
+Thumbs.db
+CODE_REVIEW.md

@@ -25,6 +25,36 @@ type HevyWorkout struct {
 	Exercises []Exercise `json:"exercises"`
 }
 
+// UnifiedWorkout represents the app-agnostic schema for all workouts stored in the database.
+type UnifiedWorkout struct {
+	ID          string
+	SourceApp   string // e.g. "hevy", "strava", "strong"
+	WorkoutType string // e.g. "lifting", "cardio", "mobility"
+	Title       string
+	RoutineID   *string
+	StartTime   string
+	EndTime     string
+	UpdatedAt   string
+	CreatedAt   string
+	Exercises   []Exercise
+}
+
+// ToUnified translates a raw Hevy payload into our app-agnostic UnifiedWorkout schema.
+func (h *HevyWorkout) ToUnified() *UnifiedWorkout {
+	return &UnifiedWorkout{
+		ID:          h.ID,
+		SourceApp:   "hevy",
+		WorkoutType: "lifting", // Hevy is primarily lifting
+		Title:       h.Title,
+		RoutineID:   h.RoutineID,
+		StartTime:   h.StartTime,
+		EndTime:     h.EndTime,
+		UpdatedAt:   h.UpdatedAt,
+		CreatedAt:   h.CreatedAt,
+		Exercises:   h.Exercises,
+	}
+}
+
 // Exercise represents an individual movement within a workout.
 type Exercise struct {
 	Index              int    `json:"index"`
@@ -87,10 +117,26 @@ type TelegramCallbackQuery struct {
 
 // TelegramMessage holds the message body from a Telegram user.
 type TelegramMessage struct {
-	MessageID int           `json:"message_id"`
-	From      *TelegramUser `json:"from,omitempty"`
-	Chat      TelegramChat  `json:"chat"`
-	Text      string        `json:"text,omitempty"`
+	MessageID int               `json:"message_id"`
+	From      *TelegramUser     `json:"from,omitempty"`
+	Chat      TelegramChat      `json:"chat"`
+	Text      string            `json:"text,omitempty"`
+	Video     *TelegramVideo    `json:"video,omitempty"`
+	Document  *TelegramDocument `json:"document,omitempty"`
+}
+
+// TelegramVideo represents an incoming video file.
+type TelegramVideo struct {
+	FileID   string `json:"file_id"`
+	FileSize int    `json:"file_size"`
+	MimeType string `json:"mime_type,omitempty"`
+}
+
+// TelegramDocument represents an incoming document (sometimes videos are sent as documents).
+type TelegramDocument struct {
+	FileID   string `json:"file_id"`
+	FileSize int    `json:"file_size"`
+	MimeType string `json:"mime_type,omitempty"`
 }
 
 // TelegramUser holds the sender identity.

@@ -11,8 +11,8 @@ RUN apk add --no-cache git ca-certificates
 # which dependencies are actually used before it can fetch them.
 COPY . .
 
-# Fetch dependencies and generate go.sum in one step
-RUN go mod tidy
+# Fetch dependencies using the committed go.sum
+RUN go mod download
 
 # Compile a statically-linked binary (no libc dependency)
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /bot ./cmd/bot
