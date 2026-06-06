@@ -19,6 +19,7 @@ import (
 	"github.com/AdiBishara/hevybot/internal/db"
 	"github.com/AdiBishara/hevybot/internal/handlers"
 	"github.com/AdiBishara/hevybot/internal/models"
+	"github.com/AdiBishara/hevybot/internal/queue"
 	"github.com/AdiBishara/hevybot/internal/telegram"
 )
 
@@ -62,9 +63,36 @@ func main() {
 		logger.Warn("failed to set telegram menu commands", "error", err)
 	}
 
-	// ── Instantiate handlers (inject dependencies as they are added per phase) ──
-	hevyH := handlers.NewHevyHandler(logger, cfg.HevyWebhookSecret, cfg.HevyAPIKey, store, aiClient, tgClient, cfg.TelegramChatID)
-	telegramH := handlers.NewTelegramHandler(logger, cfg.TelegramWebhookSecret, tgClient, store, aiClient, cfg.HevyAPIKey, cfg.AuthorizedChatIDs)
+	// ── Redis Broker ──
+	broker, err := queue.NewRedisBroker(cfg.RedisURL, logger)
+	if err != nil {
+		logger.Error("failed to connect to redis", "error", err)
+		os.Exit(1)
+	}
+	defer broker.Close()
+	logger.Info("connected to redis successfully", "url", cfg.RedisURL)
+
+	if err := broker.EnsureGroup(context.Background()); err != nil {
+		logger.Error("failed to create redis consumer group", "error", err)
+		os.Exit(1)
+	}
+
+	// ── Job Processor (consumes jobs from Redis) ──
+	processor := handlers.NewProcessor(logger, store, aiClient, tgClient, cfg.HevyAPIKey, cfg.TelegramChatID)
+
+	// ── Start consumer in-process (single-container deployment for Koyeb free tier) ──
+	consumerCtx, consumerCancel := context.WithCancel(context.Background())
+	go func() {
+		// 12s throttle matches the Gemini free-tier rate limit (5 RPM = 1 req/12s)
+		if err := broker.Consume(consumerCtx, processor.Handle, 12*time.Second); err != nil && consumerCtx.Err() == nil {
+			logger.Error("consumer loop exited unexpectedly", "error", err)
+		}
+	}()
+	logger.Info("redis consumer started (in-process)")
+
+	// ── Instantiate handlers (thin publishers) ──
+	hevyH := handlers.NewHevyHandler(logger, cfg.HevyWebhookSecret, broker)
+	telegramH := handlers.NewTelegramHandler(logger, cfg.TelegramWebhookSecret, tgClient, store, aiClient, broker, cfg.AuthorizedChatIDs)
 
 	// ── Router ──
 	r := chi.NewRouter()
@@ -110,6 +138,9 @@ func main() {
 	<-quit
 
 	logger.Info("shutdown signal received — draining connections")
+
+	// Stop the consumer first so no new jobs are picked up during shutdown.
+	consumerCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

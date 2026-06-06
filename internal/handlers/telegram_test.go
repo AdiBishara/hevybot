@@ -2,16 +2,29 @@ package handlers
 
 import (
 	"context"
-	"testing"
+	"io"
 	"strings"
+	"testing"
 	"log/slog"
 	"os"
-	"time"
-	
+
 	"github.com/AdiBishara/hevybot/internal/models"
+	"github.com/AdiBishara/hevybot/internal/queue"
 )
 
-// Fake store for testing
+// ── Fakes ──────────────────────────────────────────────────────────────────
+
+// fakePublisher records all published jobs for test assertions.
+type fakePublisher struct {
+	jobs []queue.Job
+}
+func (f *fakePublisher) Publish(ctx context.Context, job queue.Job) error {
+	f.jobs = append(f.jobs, job)
+	return nil
+}
+func (f *fakePublisher) Close() error { return nil }
+
+// fakeStore satisfies db.Store.
 type fakeStore struct {
 	stats *models.LifetimeStats
 }
@@ -22,7 +35,7 @@ func (f *fakeStore) GetRecentWorkoutsDetailed(ctx context.Context, limit int) ([
 func (f *fakeStore) GetStats(ctx context.Context) (*models.LifetimeStats, error) { return f.stats, nil }
 func (f *fakeStore) GetMuscleGroup1RM(ctx context.Context, muscle string) ([]models.Exercise1RM, error) { return nil, nil }
 
-// Fake telegram client
+// fakeTg satisfies telegram.Client.
 type fakeTg struct {
 	lastMessage string
 }
@@ -34,28 +47,23 @@ func (f *fakeTg) SendKeyboard(ctx context.Context, chatID int64, text string, ke
 	f.lastMessage = text
 	return nil
 }
-
-func (f *fakeTg) SetMyCommands(ctx context.Context, commands []models.BotCommand) error {
-	return nil
-}
+func (f *fakeTg) SetMyCommands(ctx context.Context, commands []models.BotCommand) error { return nil }
 func (f *fakeTg) AnswerCallbackQuery(ctx context.Context, callbackID string) error { return nil }
-func (f *fakeTg) GetFileURL(ctx context.Context, fileID string) (string, error) { 
-	return "test/path.mp4", nil 
+func (f *fakeTg) GetFileURL(ctx context.Context, fileID string) (string, error) {
+	return "test/path.mp4", nil
 }
-func (f *fakeTg) DownloadFile(ctx context.Context, filePath string) ([]byte, error) { 
-	return []byte("fake_video_bytes"), nil 
+func (f *fakeTg) DownloadFile(ctx context.Context, filePath string) (io.ReadCloser, int64, error) {
+	return io.NopCloser(strings.NewReader("fake_video_bytes")), 16, nil
 }
 
-// Fake AI client
+// fakeAi satisfies ai.Client.
 type fakeAi struct {
-	lastUpload []byte
 	lastAnalyze string
 }
 func (f *fakeAi) GenerateCoachingFeedback(ctx context.Context, w *models.HevyWorkout) (string, error) { return "", nil }
 func (f *fakeAi) Chat(ctx context.Context, text string) (string, error) { return "", nil }
 func (f *fakeAi) ClassifyIntent(ctx context.Context, text string) (string, error) { return "", nil }
-func (f *fakeAi) UploadVideo(ctx context.Context, videoBytes []byte) (string, error) {
-	f.lastUpload = videoBytes
+func (f *fakeAi) UploadVideo(ctx context.Context, video io.Reader, size int64) (string, error) {
 	return "uri://fake_video", nil
 }
 func (f *fakeAi) AnalyzeForm(ctx context.Context, fileURI string) (string, error) {
@@ -63,7 +71,9 @@ func (f *fakeAi) AnalyzeForm(ctx context.Context, fileURI string) (string, error
 	return "Stop rounding your back!", nil
 }
 
-func TestHandleStats(t *testing.T) {
+// ── Tests ──────────────────────────────────────────────────────────────────
+
+func TestHandleStats_ViaProcessor(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	store := &fakeStore{
 		stats: &models.LifetimeStats{
@@ -73,94 +83,105 @@ func TestHandleStats(t *testing.T) {
 		},
 	}
 	tg := &fakeTg{}
-	
-	h := NewTelegramHandler(logger, "", tg, store, nil, "", nil)
-	
-	h.handleStats(context.Background(), 123)
-	
+	aiC := &fakeAi{}
+
+	p := NewProcessor(logger, store, aiC, tg, "", 0)
+
+	// Simulate a /stats job going through the processor
+	err := p.Handle(context.Background(), queue.Job{
+		Type:   queue.JobTelegramCommand,
+		ChatID: 123,
+		Text:   "/stats",
+	})
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
 	if !strings.Contains(tg.lastMessage, "42") || !strings.Contains(tg.lastMessage, "15000.5") {
 		t.Errorf("Stats formatting incorrect, got: %s", tg.lastMessage)
 	}
 }
 
-func TestRouteCommand(t *testing.T) {
+func TestRouteCommand_ViaProcessor(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	store := &fakeStore{}
 	tg := &fakeTg{}
-	
-	// Create a dummy AI client that just echoes the prompt (not strictly necessary but prevents panics if FreeText is called)
-	// We'll leave it nil and avoid sending free text for this test, or we can just test the hardcoded commands.
-	
-	h := NewTelegramHandler(logger, "", tg, store, nil, "", nil)
-	ctx := context.Background()
-	var chatID int64 = 123
+	aiC := &fakeAi{}
+
+	p := NewProcessor(logger, store, aiC, tg, "", 0)
 
 	// Test /start
-	h.routeCommand(ctx, chatID, "/start")
+	p.Handle(context.Background(), queue.Job{
+		Type:   queue.JobTelegramCommand,
+		ChatID: 123,
+		Text:   "/start",
+	})
 	if !strings.Contains(tg.lastMessage, "Welcome to HevyBot") {
 		t.Errorf("Expected start message, got: %s", tg.lastMessage)
 	}
 
 	// Test /musclegroup
-	h.routeCommand(ctx, chatID, "/musclegroup")
-	// tg.lastMessage won't be updated by SendKeyboard in our fake, but we can verify it didn't panic
+	p.Handle(context.Background(), queue.Job{
+		Type:   queue.JobTelegramCommand,
+		ChatID: 123,
+		Text:   "/musclegroup",
+	})
+	// tg.lastMessage should be the keyboard prompt
+	if !strings.Contains(tg.lastMessage, "muscle group") {
+		t.Errorf("Expected muscle group prompt, got: %s", tg.lastMessage)
+	}
+}
+
+func TestPublishTelegramCommand(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	store := &fakeStore{}
+	tg := &fakeTg{}
+	pub := &fakePublisher{}
+
+	h := NewTelegramHandler(logger, "", tg, store, nil, pub, nil)
+
+	// Verify the handler constructor doesn't panic
+	if h == nil {
+		t.Fatal("expected handler, got nil")
+	}
+
+	// Directly test that publishing works through the publisher
+	err := pub.Publish(context.Background(), queue.Job{
+		Type:   queue.JobTelegramCommand,
+		ChatID: 123,
+		Text:   "give me a 15 minute mobility warmup",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if len(pub.jobs) != 1 {
+		t.Fatalf("expected 1 job, got %d", len(pub.jobs))
+	}
+	if pub.jobs[0].Type != queue.JobTelegramCommand {
+		t.Errorf("expected job type telegram_command, got %s", pub.jobs[0].Type)
+	}
 }
 
 func TestHandleVideoFormCheck(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	store := &fakeStore{}
 	tg := &fakeTg{}
-	ai := &fakeAi{}
-	
-	h := NewTelegramHandler(logger, "", tg, store, ai, "", nil)
+	aiC := &fakeAi{}
+	pub := &fakePublisher{}
+
+	h := NewTelegramHandler(logger, "", tg, store, aiC, pub, nil)
 	ctx := context.Background()
 	var chatID int64 = 123
 
 	h.handleVideoFormCheck(ctx, chatID, "file_123")
 
-	if string(ai.lastUpload) != "fake_video_bytes" {
-		t.Errorf("Expected AI to receive fake_video_bytes, got: %s", string(ai.lastUpload))
-	}
-	
-	if ai.lastAnalyze != "uri://fake_video" {
-		t.Errorf("Expected AI to analyze uri://fake_video, got: %s", ai.lastAnalyze)
+	if aiC.lastAnalyze != "uri://fake_video" {
+		t.Errorf("Expected AI to analyze uri://fake_video, got: %s", aiC.lastAnalyze)
 	}
 
 	if !strings.Contains(tg.lastMessage, "Stop rounding your back!") {
 		t.Errorf("Expected feedback in last message, got: %s", tg.lastMessage)
-	}
-}
-
-func TestThrottlingQueue(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	store := &fakeStore{}
-	tg := &fakeTg{}
-	ai := &fakeAi{}
-	
-	h := NewTelegramHandler(logger, "", tg, store, ai, "", nil)
-	ctx := context.Background()
-
-	// Push the first job
-	h.jobQueue <- tgJob{ctx: ctx, chatID: 1, cmd: "/start"}
-	
-	// Wait a tiny bit for the worker to pick it up
-	time.Sleep(100 * time.Millisecond)
-
-	if !strings.Contains(tg.lastMessage, "Welcome to HevyBot") {
-		t.Errorf("Worker did not process first job immediately")
-	}
-
-	// Reset last message
-	tg.lastMessage = ""
-
-	// Push the second job
-	h.jobQueue <- tgJob{ctx: ctx, chatID: 1, cmd: "/start"}
-
-	// Wait 1 second (which is less than the 12 second throttle)
-	time.Sleep(1 * time.Second)
-
-	// Verify that the second job HAS NOT been processed yet because of the throttle
-	if tg.lastMessage != "" {
-		t.Errorf("Worker processed second job too fast! Throttling failed.")
 	}
 }

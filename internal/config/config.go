@@ -21,6 +21,7 @@ type Config struct {
 	TursoAuthToken    string // JWT issued by Turso
 	GeminiAPIKey      string // Key from Google AI Studio
 	GeminiModel       string // e.g., gemini-1.5-pro
+	RedisURL          string // redis://host:port/db (or rediss:// for TLS, e.g. Upstash)
 }
 
 // Load reads required environment variables and returns a validated Config.
@@ -70,6 +71,7 @@ func Load() (*Config, error) {
 		TursoAuthToken:        tursoAuthToken,
 		GeminiAPIKey:          geminiAPIKey,
 		GeminiModel:           getEnv("GEMINI_MODEL", "gemini-2.5-flash"),
+		RedisURL:              getEnv("REDIS_URL", "redis://localhost:6379/0"),
 	}
 
 	if cfg.Port == "" {
@@ -121,15 +123,4 @@ func appendUnique(list []int64, id int64) []int64 {
 	return append(list, id)
 }
 
-// requireEnvInt64 fetches an env var and parses it as int64, returning an error if missing or invalid.
-func requireEnvInt64(key string) (int64, error) {
-	v, err := requireEnv(key)
-	if err != nil {
-		return 0, err
-	}
-	i, err := strconv.ParseInt(v, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("config: environment variable %q must be a valid integer", key)
-	}
-	return i, nil
-}
+
