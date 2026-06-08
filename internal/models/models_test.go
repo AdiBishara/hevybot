@@ -131,3 +131,79 @@ func TestJSONUnmarshal_HevyWorkout(t *testing.T) {
 		t.Errorf("Expected weight 100, got %v", *hw.Exercises[0].Sets[0].WeightKG)
 	}
 }
+
+func TestTelegramMessage_LargestPhoto(t *testing.T) {
+	// Telegram delivers photos smallest -> largest; we want the highest-resolution one.
+	rawJSON := []byte(`{
+		"message_id": 7,
+		"chat": {"id": 555},
+		"photo": [
+			{"file_id": "thumb", "width": 90,  "height": 60,  "file_size": 1200},
+			{"file_id": "mid",   "width": 320, "height": 240, "file_size": 9000},
+			{"file_id": "full",  "width": 1280,"height": 960, "file_size": 90000}
+		]
+	}`)
+
+	var msg TelegramMessage
+	if err := json.Unmarshal(rawJSON, &msg); err != nil {
+		t.Fatalf("failed to unmarshal: %v", err)
+	}
+	if len(msg.Photo) != 3 {
+		t.Fatalf("expected 3 photo sizes, got %d", len(msg.Photo))
+	}
+	largest := msg.LargestPhoto()
+	if largest == nil || largest.FileID != "full" {
+		t.Errorf("expected largest photo file_id 'full', got %+v", largest)
+	}
+
+	// No photo -> nil.
+	empty := &TelegramMessage{}
+	if empty.LargestPhoto() != nil {
+		t.Error("expected nil when no photos present")
+	}
+}
+
+func TestParsedWorkout_JSON(t *testing.T) {
+	// Mirrors Gemini's structured (responseSchema) output for a board photo.
+	// Kettlebell Swing intentionally omits weight (null) — boards often don't list it.
+	raw := []byte(`{
+		"title": "Saturday WOD",
+		"exercises": [
+			{"name": "Kettlebell Swing", "sets": [
+				{"type": "normal", "weight_kg": null, "reps": 21}
+			]},
+			{"name": "Thruster", "sets": [
+				{"type": "normal", "weight_kg": 42.5, "reps": 5}
+			]}
+		]
+	}`)
+
+	var pw ParsedWorkout
+	if err := json.Unmarshal(raw, &pw); err != nil {
+		t.Fatalf("failed to unmarshal ParsedWorkout: %v", err)
+	}
+	if pw.Title != "Saturday WOD" {
+		t.Errorf("expected title 'Saturday WOD', got %q", pw.Title)
+	}
+	if len(pw.Exercises) != 2 {
+		t.Fatalf("expected 2 exercises, got %d", len(pw.Exercises))
+	}
+
+	// Missing weight must decode to a nil pointer (the signal for Layer-2 inference).
+	kb := pw.Exercises[0]
+	if kb.Name != "Kettlebell Swing" {
+		t.Errorf("expected 'Kettlebell Swing', got %q", kb.Name)
+	}
+	if kb.Sets[0].WeightKG != nil {
+		t.Errorf("expected nil weight for kettlebell swing, got %v", *kb.Sets[0].WeightKG)
+	}
+	if kb.Sets[0].Reps == nil || *kb.Sets[0].Reps != 21 {
+		t.Errorf("expected 21 reps, got %v", kb.Sets[0].Reps)
+	}
+
+	// Present weight must round-trip.
+	th := pw.Exercises[1]
+	if th.Sets[0].WeightKG == nil || *th.Sets[0].WeightKG != 42.5 {
+		t.Errorf("expected thruster weight 42.5, got %v", th.Sets[0].WeightKG)
+	}
+}

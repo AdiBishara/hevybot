@@ -117,12 +117,37 @@ type TelegramCallbackQuery struct {
 
 // TelegramMessage holds the message body from a Telegram user.
 type TelegramMessage struct {
-	MessageID int               `json:"message_id"`
-	From      *TelegramUser     `json:"from,omitempty"`
-	Chat      TelegramChat      `json:"chat"`
-	Text      string            `json:"text,omitempty"`
-	Video     *TelegramVideo    `json:"video,omitempty"`
-	Document  *TelegramDocument `json:"document,omitempty"`
+	MessageID int                 `json:"message_id"`
+	From      *TelegramUser       `json:"from,omitempty"`
+	Chat      TelegramChat        `json:"chat"`
+	Text      string              `json:"text,omitempty"`
+	Video     *TelegramVideo      `json:"video,omitempty"`
+	Document  *TelegramDocument   `json:"document,omitempty"`
+	Photo     []TelegramPhotoSize `json:"photo,omitempty"`
+}
+
+// TelegramPhotoSize represents one size of an incoming photo. Telegram sends a
+// photo as an array of sizes (thumbnail → full); the largest is the last element.
+type TelegramPhotoSize struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id,omitempty"`
+	Width        int    `json:"width"`
+	Height       int    `json:"height"`
+	FileSize     int    `json:"file_size,omitempty"`
+}
+
+// LargestPhoto returns the highest-resolution photo size for OCR, or nil if none.
+func (m *TelegramMessage) LargestPhoto() *TelegramPhotoSize {
+	if len(m.Photo) == 0 {
+		return nil
+	}
+	best := &m.Photo[0]
+	for i := 1; i < len(m.Photo); i++ {
+		if m.Photo[i].Width*m.Photo[i].Height > best.Width*best.Height {
+			best = &m.Photo[i]
+		}
+	}
+	return best
 }
 
 // TelegramVideo represents an incoming video file.
@@ -155,4 +180,26 @@ type TelegramChat struct {
 type BotCommand struct {
 	Command     string `json:"command"`
 	Description string `json:"description"`
+}
+
+// ParsedWorkout is the structured result of OCR-parsing a workout photo with Gemini.
+// It holds exercise *names* (not Hevy template IDs); name→ID resolution happens later
+// against the Hevy exercise-template catalog.
+type ParsedWorkout struct {
+	Title     string           `json:"title"`
+	Exercises []ParsedExercise `json:"exercises"`
+}
+
+// ParsedExercise is one movement read off the board, with its sets.
+type ParsedExercise struct {
+	Name string      `json:"name"`
+	Sets []ParsedSet `json:"sets"`
+}
+
+// ParsedSet is one set read off the board. WeightKG is a pointer because boards
+// often omit the weight (e.g. kettlebell swings) — nil means "not written / unknown".
+type ParsedSet struct {
+	Type     string   `json:"type"`
+	WeightKG *float64 `json:"weight_kg"`
+	Reps     *int     `json:"reps"`
 }

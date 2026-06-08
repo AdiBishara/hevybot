@@ -27,5 +27,21 @@ services:
           memory: 512M
     restart: unless-stopped
 
+  # Standalone consumer process — reuses the same image, different entrypoint.
+  worker:
+    image: hevybot:latest
+    container_name: hevybot_worker
+    entrypoint: ["/worker"]
+    env_file:
+      - .env
+    depends_on:
+      - redis
+      - bot
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+
 volumes:
   redis_data:

@@ -36,6 +36,12 @@ const (
 	JobWorkoutFeedback JobType = "workout_feedback"
 	// JobTelegramCommand: a user sent a text message/command. Carries ChatID and Text.
 	JobTelegramCommand JobType = "telegram_command"
+	// JobPhotoWorkout: a user sent a photo of a workout board. Carries ChatID and FileID.
+	// The worker downloads the image, OCR-parses it, saves a draft, and sends a review message.
+	JobPhotoWorkout JobType = "photo_workout"
+	// JobCommitWorkout: the user approved a reviewed draft. Carries ChatID and DraftID.
+	// The worker resolves/creates Hevy templates and creates the workout in Hevy.
+	JobCommitWorkout JobType = "commit_workout"
 )
 
 // Job is the serializable unit of work placed on the stream.
@@ -46,6 +52,8 @@ type Job struct {
 	WorkoutID string  `json:"workout_id,omitempty"`
 	ChatID    int64   `json:"chat_id,omitempty"`
 	Text      string  `json:"text,omitempty"`
+	FileID    string  `json:"file_id,omitempty"`  // Telegram file id (JobPhotoWorkout)
+	DraftID   string  `json:"draft_id,omitempty"` // Redis draft key (JobCommitWorkout)
 }
 
 // Publisher is the producer-side dependency used by the HTTP handlers.

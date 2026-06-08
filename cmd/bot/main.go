@@ -77,18 +77,27 @@ func main() {
 		os.Exit(1)
 	}
 
-	// ── Job Processor (consumes jobs from Redis) ──
-	processor := handlers.NewProcessor(logger, store, aiClient, tgClient, cfg.HevyAPIKey, cfg.TelegramChatID)
-
-	// ── Start consumer in-process (single-container deployment for Koyeb free tier) ──
-	consumerCtx, consumerCancel := context.WithCancel(context.Background())
-	go func() {
-		// 12s throttle matches the Gemini free-tier rate limit (5 RPM = 1 req/12s)
-		if err := broker.Consume(consumerCtx, processor.Handle, 12*time.Second); err != nil && consumerCtx.Err() == nil {
-			logger.Error("consumer loop exited unexpectedly", "error", err)
-		}
-	}()
-	logger.Info("redis consumer started (in-process)")
+	// ── Optional in-process consumer ──
+	// By default the bot is a pure publisher and the standalone `cmd/worker`
+	// process consumes the queue (true separation of concerns). For a cheap
+	// single-container deploy (e.g. Koyeb free tier) set RUN_WORKER_IN_PROCESS=true
+	// to also run the consumer here. Don't enable this AND run a separate worker,
+	// or you'll have two consumers splitting (and effectively halving) the throttle.
+	consumerCancel := func() {}
+	if os.Getenv("RUN_WORKER_IN_PROCESS") == "true" {
+		processor := handlers.NewProcessor(logger, store, aiClient, tgClient, cfg.HevyAPIKey, cfg.TelegramChatID)
+		var consumerCtx context.Context
+		consumerCtx, consumerCancel = context.WithCancel(context.Background())
+		go func() {
+			// 12s throttle matches the Gemini free-tier rate limit (5 RPM = 1 req/12s)
+			if err := broker.Consume(consumerCtx, processor.Handle, 12*time.Second); err != nil && consumerCtx.Err() == nil {
+				logger.Error("consumer loop exited unexpectedly", "error", err)
+			}
+		}()
+		logger.Info("redis consumer started (in-process)")
+	} else {
+		logger.Info("in-process consumer disabled; run cmd/worker to process jobs (set RUN_WORKER_IN_PROCESS=true to co-locate)")
+	}
 
 	// ── Instantiate handlers (thin publishers) ──
 	hevyH := handlers.NewHevyHandler(logger, cfg.HevyWebhookSecret, broker)

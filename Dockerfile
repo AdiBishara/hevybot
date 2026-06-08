@@ -14,8 +14,10 @@ COPY . .
 # Fetch dependencies using the committed go.sum
 RUN go mod download
 
-# Compile a statically-linked binary (no libc dependency)
+# Compile statically-linked binaries (no libc dependency) for both the
+# HTTP/publisher process and the standalone queue consumer.
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /bot ./cmd/bot
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /worker ./cmd/worker
 
 # ── Stage 2: Minimal runtime image ──────────────────────────────────────────
 FROM scratch
@@ -23,8 +25,10 @@ FROM scratch
 # CA certs are required at runtime for HTTPS calls to Turso, Telegram, Gemini
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
-# The compiled binary is the only thing that runs in production
+# Both binaries ship in the image; the compose/worker service overrides the
+# entrypoint to /worker. Defaults to the bot.
 COPY --from=builder /bot /bot
+COPY --from=builder /worker /worker
 
 EXPOSE 8080
 
