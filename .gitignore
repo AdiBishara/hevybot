@@ -13,3 +13,7 @@ Thumbs.db
 # Legacy scratch files
 GO_files/
 *.docx
+
+# Claude Code local settings & leftover worktrees
+.claude/settings.local.json
+.claude/worktrees/
