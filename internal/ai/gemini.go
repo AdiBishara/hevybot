@@ -3,6 +3,7 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,25 +21,35 @@ type Client interface {
 	ClassifyIntent(ctx context.Context, text string) (string, error)
 	UploadVideo(ctx context.Context, video io.Reader, size int64) (string, error)
 	AnalyzeForm(ctx context.Context, fileURI string) (string, error)
+	// ExtractWorkoutFromImage OCR-parses a workout-board photo into a structured workout.
+	ExtractWorkoutFromImage(ctx context.Context, image io.Reader, size int64) (models.ParsedWorkout, error)
 }
 
+const geminiBaseURL = "https://generativelanguage.googleapis.com"
+
 type geminiClient struct {
-	apiKey string
-	model  string
-	client *http.Client
+	apiKey  string
+	model   string
+	baseURL string
+	client  *http.Client
 }
 
 // NewGeminiClient returns a new AI client using the provided Google AI Studio key and model name.
 func NewGeminiClient(apiKey, model string) Client {
 	return &geminiClient{
-		apiKey: apiKey,
-		model:  model,
-		client: &http.Client{Timeout: 60 * time.Second}, // Increased to 60s for massive routine generation
+		apiKey:  apiKey,
+		model:   model,
+		baseURL: geminiBaseURL,
+		client:  &http.Client{Timeout: 60 * time.Second}, // Increased to 60s for massive routine generation
 	}
 }
 
 func (c *geminiClient) doGenerate(ctx context.Context, reqBody map[string]interface{}) (string, error) {
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", c.model)
+	base := c.baseURL
+	if base == "" {
+		base = geminiBaseURL
+	}
+	url := fmt.Sprintf("%s/v1beta/models/%s:generateContent", base, c.model)
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", err
@@ -369,4 +380,109 @@ func (c *geminiClient) AnalyzeForm(ctx context.Context, fileURI string) (string,
 		return "No response from AI.", nil
 	}
 	return res, nil
+}
+
+// extractWorkoutPrompt instructs Gemini to OCR a CrossFit whiteboard into structured data.
+const extractWorkoutPrompt = `This image is a photo of a gym/CrossFit workout written on a board.
+Extract every exercise and its sets. Rules:
+- Expect CrossFit movements (thrusters, wall balls, kettlebell swings, toes-to-bar, box jumps, etc.).
+- Treat each set as type "normal" unless the board clearly says warmup/failure/dropset.
+- If a weight is NOT written for an exercise (common for bodyweight or assumed loads), set weight_kg to null. Do not guess a number.
+- Weights are in kilograms.
+- "3x10" means 3 sets of 10 reps. Expand it into 3 sets.
+- Use a short, sensible workout title.`
+
+// extractWorkoutSchema is the Gemini responseSchema constraining output to models.ParsedWorkout.
+var extractWorkoutSchema = map[string]interface{}{
+	"type": "OBJECT",
+	"properties": map[string]interface{}{
+		"title": map[string]interface{}{"type": "STRING"},
+		"exercises": map[string]interface{}{
+			"type": "ARRAY",
+			"items": map[string]interface{}{
+				"type": "OBJECT",
+				"properties": map[string]interface{}{
+					"name": map[string]interface{}{"type": "STRING"},
+					"sets": map[string]interface{}{
+						"type": "ARRAY",
+						"items": map[string]interface{}{
+							"type": "OBJECT",
+							"properties": map[string]interface{}{
+								"type":      map[string]interface{}{"type": "STRING"},
+								"weight_kg": map[string]interface{}{"type": "NUMBER", "nullable": true},
+								"reps":      map[string]interface{}{"type": "INTEGER", "nullable": true},
+							},
+							"required": []string{"type"},
+						},
+					},
+				},
+				"required": []string{"name", "sets"},
+			},
+		},
+	},
+	"required": []string{"title", "exercises"},
+}
+
+// ExtractWorkoutFromImage sends a board photo to Gemini and returns the parsed workout.
+func (c *geminiClient) ExtractWorkoutFromImage(ctx context.Context, image io.Reader, size int64) (models.ParsedWorkout, error) {
+	var out models.ParsedWorkout
+
+	data, err := io.ReadAll(image)
+	if err != nil {
+		return out, fmt.Errorf("ai: read image: %w", err)
+	}
+	if len(data) == 0 {
+		return out, fmt.Errorf("ai: empty image")
+	}
+	b64 := base64.StdEncoding.EncodeToString(data)
+
+	reqBody := map[string]interface{}{
+		"contents": []map[string]interface{}{
+			{
+				"parts": []interface{}{
+					map[string]interface{}{
+						"inline_data": map[string]interface{}{
+							"mime_type": "image/jpeg",
+							"data":      b64,
+						},
+					},
+					map[string]string{"text": extractWorkoutPrompt},
+				},
+			},
+		},
+		"systemInstruction": map[string]interface{}{
+			"parts": []map[string]interface{}{
+				{"text": "You are a precise OCR engine for gym whiteboards. Output only data that is actually written on the board."},
+			},
+		},
+		"generationConfig": map[string]interface{}{
+			"temperature":      0.1,
+			"responseMimeType": "application/json",
+			"responseSchema":   extractWorkoutSchema,
+		},
+	}
+
+	raw, err := c.doGenerate(ctx, reqBody)
+	if err != nil {
+		return out, err
+	}
+	raw = stripJSONFences(raw)
+	if strings.TrimSpace(raw) == "" {
+		return out, fmt.Errorf("ai: empty extraction response")
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return out, fmt.Errorf("ai: parse extracted workout: %w (raw: %s)", err, raw)
+	}
+	return out, nil
+}
+
+// stripJSONFences removes ```json ... ``` fences if the model wrapped its output.
+func stripJSONFences(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		s = strings.TrimPrefix(s, "```json")
+		s = strings.TrimPrefix(s, "```")
+		s = strings.TrimSuffix(s, "```")
+	}
+	return strings.TrimSpace(s)
 }

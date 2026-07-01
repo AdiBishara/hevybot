@@ -21,10 +21,20 @@ type Client interface {
 	SetMyCommands(ctx context.Context, commands []models.BotCommand) error
 	GetFileURL(ctx context.Context, fileID string) (string, error)
 	DownloadFile(ctx context.Context, filePath string) (io.ReadCloser, int64, error)
+	// SendMessageReturningID sends a message (optionally with an inline keyboard)
+	// and returns its message_id, so the message can be edited later.
+	SendMessageReturningID(ctx context.Context, chatID int64, text string, keyboard interface{}) (int, error)
+	// EditMessageText rewrites an existing message's text (and keyboard, if given).
+	EditMessageText(ctx context.Context, chatID int64, messageID int, text string, keyboard interface{}) error
+	// EditMessageReplyMarkup swaps an existing message's inline keyboard only.
+	EditMessageReplyMarkup(ctx context.Context, chatID int64, messageID int, keyboard interface{}) error
 }
+
+const telegramBaseURL = "https://api.telegram.org"
 
 type tgClient struct {
 	botToken string
+	baseURL  string
 	client   *http.Client
 }
 
@@ -32,6 +42,7 @@ type tgClient struct {
 func NewTelegramClient(botToken string) Client {
 	return &tgClient{
 		botToken: botToken,
+		baseURL:  telegramBaseURL,
 		client:   &http.Client{Timeout: 10 * time.Second},
 	}
 }
@@ -294,4 +305,100 @@ func (c *tgClient) DownloadFile(ctx context.Context, filePath string) (io.ReadCl
 	}
 
 	return resp.Body, resp.ContentLength, nil
+}
+
+// postForMessageID calls a Telegram API method and returns the resulting message_id.
+func (c *tgClient) postForMessageID(ctx context.Context, method string, body map[string]interface{}) (int, error) {
+	url := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.botToken, method)
+
+	b, err := json.Marshal(body)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(b))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("telegram %s returned status %d: %s", method, resp.StatusCode, string(respBytes))
+	}
+
+	var res struct {
+		Result struct {
+			MessageID int `json:"message_id"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(respBytes, &res); err != nil {
+		return 0, err
+	}
+	return res.Result.MessageID, nil
+}
+
+// SendMessageReturningID sends a message (optionally with an inline keyboard) and
+// returns its message_id. Falls back to plain text if MarkdownV2 is rejected.
+func (c *tgClient) SendMessageReturningID(ctx context.Context, chatID int64, text string, keyboard interface{}) (int, error) {
+	body := map[string]interface{}{
+		"chat_id":    chatID,
+		"text":       sanitizeMarkdownV2(text),
+		"parse_mode": "MarkdownV2",
+	}
+	if keyboard != nil {
+		body["reply_markup"] = keyboard
+	}
+
+	id, err := c.postForMessageID(ctx, "sendMessage", body)
+	if err == nil {
+		return id, nil
+	}
+
+	// Plain-text fallback (no parse_mode).
+	fb := map[string]interface{}{"chat_id": chatID, "text": text}
+	if keyboard != nil {
+		fb["reply_markup"] = keyboard
+	}
+	return c.postForMessageID(ctx, "sendMessage", fb)
+}
+
+// EditMessageText rewrites an existing message's text and (optionally) its keyboard.
+func (c *tgClient) EditMessageText(ctx context.Context, chatID int64, messageID int, text string, keyboard interface{}) error {
+	body := map[string]interface{}{
+		"chat_id":    chatID,
+		"message_id": messageID,
+		"text":       sanitizeMarkdownV2(text),
+		"parse_mode": "MarkdownV2",
+	}
+	if keyboard != nil {
+		body["reply_markup"] = keyboard
+	}
+
+	if _, err := c.postForMessageID(ctx, "editMessageText", body); err != nil {
+		// Plain-text fallback.
+		fb := map[string]interface{}{"chat_id": chatID, "message_id": messageID, "text": text}
+		if keyboard != nil {
+			fb["reply_markup"] = keyboard
+		}
+		_, err = c.postForMessageID(ctx, "editMessageText", fb)
+		return err
+	}
+	return nil
+}
+
+// EditMessageReplyMarkup swaps only the inline keyboard on an existing message.
+func (c *tgClient) EditMessageReplyMarkup(ctx context.Context, chatID int64, messageID int, keyboard interface{}) error {
+	body := map[string]interface{}{
+		"chat_id":      chatID,
+		"message_id":   messageID,
+		"reply_markup": keyboard,
+	}
+	_, err := c.postForMessageID(ctx, "editMessageReplyMarkup", body)
+	return err
 }

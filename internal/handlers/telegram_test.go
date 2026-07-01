@@ -37,7 +37,8 @@ func (f *fakeStore) GetMuscleGroup1RM(ctx context.Context, muscle string) ([]mod
 
 // fakeTg satisfies telegram.Client.
 type fakeTg struct {
-	lastMessage string
+	lastMessage  string
+	lastEditedID int
 }
 func (f *fakeTg) SendMessage(ctx context.Context, chatID int64, text string) error {
 	f.lastMessage = text
@@ -55,10 +56,25 @@ func (f *fakeTg) GetFileURL(ctx context.Context, fileID string) (string, error) 
 func (f *fakeTg) DownloadFile(ctx context.Context, filePath string) (io.ReadCloser, int64, error) {
 	return io.NopCloser(strings.NewReader("fake_video_bytes")), 16, nil
 }
+func (f *fakeTg) SendMessageReturningID(ctx context.Context, chatID int64, text string, keyboard interface{}) (int, error) {
+	f.lastMessage = text
+	return 4242, nil
+}
+func (f *fakeTg) EditMessageText(ctx context.Context, chatID int64, messageID int, text string, keyboard interface{}) error {
+	f.lastMessage = text
+	f.lastEditedID = messageID
+	return nil
+}
+func (f *fakeTg) EditMessageReplyMarkup(ctx context.Context, chatID int64, messageID int, keyboard interface{}) error {
+	f.lastEditedID = messageID
+	return nil
+}
 
 // fakeAi satisfies ai.Client.
 type fakeAi struct {
-	lastAnalyze string
+	lastAnalyze   string
+	parsedWorkout models.ParsedWorkout
+	extractErr    error
 }
 func (f *fakeAi) GenerateCoachingFeedback(ctx context.Context, w *models.HevyWorkout) (string, error) { return "", nil }
 func (f *fakeAi) Chat(ctx context.Context, text string) (string, error) { return "", nil }
@@ -69,6 +85,9 @@ func (f *fakeAi) UploadVideo(ctx context.Context, video io.Reader, size int64) (
 func (f *fakeAi) AnalyzeForm(ctx context.Context, fileURI string) (string, error) {
 	f.lastAnalyze = fileURI
 	return "Stop rounding your back!", nil
+}
+func (f *fakeAi) ExtractWorkoutFromImage(ctx context.Context, image io.Reader, size int64) (models.ParsedWorkout, error) {
+	return f.parsedWorkout, f.extractErr
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
