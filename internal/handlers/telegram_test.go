@@ -3,10 +3,10 @@ package handlers
 import (
 	"context"
 	"io"
-	"strings"
-	"testing"
 	"log/slog"
 	"os"
+	"strings"
+	"testing"
 
 	"github.com/AdiBishara/hevybot/internal/models"
 	"github.com/AdiBishara/hevybot/internal/queue"
@@ -18,6 +18,7 @@ import (
 type fakePublisher struct {
 	jobs []queue.Job
 }
+
 func (f *fakePublisher) Publish(ctx context.Context, job queue.Job) error {
 	f.jobs = append(f.jobs, job)
 	return nil
@@ -28,18 +29,26 @@ func (f *fakePublisher) Close() error { return nil }
 type fakeStore struct {
 	stats *models.LifetimeStats
 }
+
 func (f *fakeStore) SaveWorkout(ctx context.Context, w *models.UnifiedWorkout) error { return nil }
-func (f *fakeStore) DeleteWorkout(ctx context.Context, workoutID string) error { return nil }
-func (f *fakeStore) GetLastWorkoutDetailed(ctx context.Context) (*models.LastWorkoutStats, error) { return nil, nil }
-func (f *fakeStore) GetRecentWorkoutsDetailed(ctx context.Context, limit int) ([]models.LastWorkoutStats, error) { return nil, nil }
+func (f *fakeStore) DeleteWorkout(ctx context.Context, workoutID string) error       { return nil }
+func (f *fakeStore) GetLastWorkoutDetailed(ctx context.Context) (*models.LastWorkoutStats, error) {
+	return nil, nil
+}
+func (f *fakeStore) GetRecentWorkoutsDetailed(ctx context.Context, limit int) ([]models.LastWorkoutStats, error) {
+	return nil, nil
+}
 func (f *fakeStore) GetStats(ctx context.Context) (*models.LifetimeStats, error) { return f.stats, nil }
-func (f *fakeStore) GetMuscleGroup1RM(ctx context.Context, muscle string) ([]models.Exercise1RM, error) { return nil, nil }
+func (f *fakeStore) GetMuscleGroup1RM(ctx context.Context, muscle string) ([]models.Exercise1RM, error) {
+	return nil, nil
+}
 
 // fakeTg satisfies telegram.Client.
 type fakeTg struct {
 	lastMessage  string
 	lastEditedID int
 }
+
 func (f *fakeTg) SendMessage(ctx context.Context, chatID int64, text string) error {
 	f.lastMessage = text
 	return nil
@@ -49,7 +58,7 @@ func (f *fakeTg) SendKeyboard(ctx context.Context, chatID int64, text string, ke
 	return nil
 }
 func (f *fakeTg) SetMyCommands(ctx context.Context, commands []models.BotCommand) error { return nil }
-func (f *fakeTg) AnswerCallbackQuery(ctx context.Context, callbackID string) error { return nil }
+func (f *fakeTg) AnswerCallbackQuery(ctx context.Context, callbackID string) error      { return nil }
 func (f *fakeTg) GetFileURL(ctx context.Context, fileID string) (string, error) {
 	return "test/path.mp4", nil
 }
@@ -73,17 +82,22 @@ func (f *fakeTg) EditMessageReplyMarkup(ctx context.Context, chatID int64, messa
 // fakeAi satisfies ai.Client.
 type fakeAi struct {
 	lastAnalyze   string
+	lastMime      string
 	parsedWorkout models.ParsedWorkout
 	extractErr    error
 }
-func (f *fakeAi) GenerateCoachingFeedback(ctx context.Context, w *models.HevyWorkout) (string, error) { return "", nil }
-func (f *fakeAi) Chat(ctx context.Context, text string) (string, error) { return "", nil }
+
+func (f *fakeAi) GenerateCoachingFeedback(ctx context.Context, w *models.HevyWorkout) (string, error) {
+	return "", nil
+}
+func (f *fakeAi) Chat(ctx context.Context, text string) (string, error)           { return "", nil }
 func (f *fakeAi) ClassifyIntent(ctx context.Context, text string) (string, error) { return "", nil }
-func (f *fakeAi) UploadVideo(ctx context.Context, video io.Reader, size int64) (string, error) {
+func (f *fakeAi) UploadVideo(ctx context.Context, video io.Reader, size int64, mimeType string) (string, error) {
 	return "uri://fake_video", nil
 }
-func (f *fakeAi) AnalyzeForm(ctx context.Context, fileURI string) (string, error) {
+func (f *fakeAi) AnalyzeForm(ctx context.Context, fileURI, mimeType string) (string, error) {
 	f.lastAnalyze = fileURI
+	f.lastMime = mimeType
 	return "Stop rounding your back!", nil
 }
 func (f *fakeAi) ExtractWorkoutFromImage(ctx context.Context, image io.Reader, size int64) (models.ParsedWorkout, error) {
@@ -98,7 +112,7 @@ func TestHandleStats_ViaProcessor(t *testing.T) {
 		stats: &models.LifetimeStats{
 			TotalWorkouts: 42,
 			TotalVolume:   15000.5,
-			MuscleCounts: map[string]int{"Chest": 10},
+			MuscleCounts:  map[string]int{"Chest": 10},
 		},
 	}
 	tg := &fakeTg{}
@@ -194,7 +208,11 @@ func TestHandleVideoFormCheck(t *testing.T) {
 	ctx := context.Background()
 	var chatID int64 = 123
 
-	h.handleVideoFormCheck(ctx, chatID, "file_123")
+	h.handleVideoFormCheck(ctx, chatID, "file_123", "", 1024)
+
+	if aiC.lastMime != "video/mp4" {
+		t.Errorf("expected default MIME video/mp4, got %q", aiC.lastMime)
+	}
 
 	if aiC.lastAnalyze != "uri://fake_video" {
 		t.Errorf("Expected AI to analyze uri://fake_video, got: %s", aiC.lastAnalyze)

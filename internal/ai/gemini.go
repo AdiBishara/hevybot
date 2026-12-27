@@ -19,8 +19,8 @@ type Client interface {
 	GenerateCoachingFeedback(ctx context.Context, w *models.HevyWorkout) (string, error)
 	Chat(ctx context.Context, text string) (string, error)
 	ClassifyIntent(ctx context.Context, text string) (string, error)
-	UploadVideo(ctx context.Context, video io.Reader, size int64) (string, error)
-	AnalyzeForm(ctx context.Context, fileURI string) (string, error)
+	UploadVideo(ctx context.Context, video io.Reader, size int64, mimeType string) (string, error)
+	AnalyzeForm(ctx context.Context, fileURI, mimeType string) (string, error)
 	// ExtractWorkoutFromImage OCR-parses a workout-board photo into a structured workout.
 	ExtractWorkoutFromImage(ctx context.Context, image io.Reader, size int64) (models.ParsedWorkout, error)
 }
@@ -67,7 +67,9 @@ func (c *geminiClient) doGenerate(ctx context.Context, reqBody map[string]interf
 		resp, err := c.client.Do(req)
 		if err != nil {
 			lastErr = err
-			time.Sleep(2 * time.Second)
+			if err := sleepCtx(ctx, 2*time.Second); err != nil {
+				return "", err
+			}
 			continue
 		}
 
@@ -75,9 +77,11 @@ func (c *geminiClient) doGenerate(ctx context.Context, reqBody map[string]interf
 			errBody, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			lastErr = fmt.Errorf("gemini API returned status %d: %s", resp.StatusCode, string(errBody))
-			
+
 			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError {
-				time.Sleep(2 * time.Second)
+				if err := sleepCtx(ctx, 2*time.Second); err != nil {
+					return "", err
+				}
 				continue
 			}
 			return "", lastErr
@@ -105,6 +109,16 @@ func (c *geminiClient) doGenerate(ctx context.Context, reqBody map[string]interf
 		return "", nil
 	}
 	return "", fmt.Errorf("generation failed after 3 attempts: %v", lastErr)
+}
+
+// sleepCtx waits for d, returning early with ctx.Err() if ctx is cancelled.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // GenerateCoachingFeedback formats the workout and sends it to Gemini for analysis.
@@ -214,12 +228,12 @@ func buildPrompt(w *models.HevyWorkout) string {
 			if set.Reps != nil {
 				reps = *set.Reps
 			}
-			
+
 			rpeStr := ""
 			if set.RPE != nil {
 				rpeStr = fmt.Sprintf(" (RPE: %.1f)", *set.RPE)
 			}
-			
+
 			// Handle Cardio / Duration-based sets
 			if weight == 0 && reps == 0 && (set.DistanceMeters != nil || set.DurationSeconds != nil) {
 				dist := 0.0
@@ -240,9 +254,13 @@ func buildPrompt(w *models.HevyWorkout) string {
 }
 
 // UploadVideo implements the Google resumable upload protocol to send large files.
-func (c *geminiClient) UploadVideo(ctx context.Context, video io.Reader, size int64) (string, error) {
+func (c *geminiClient) UploadVideo(ctx context.Context, video io.Reader, size int64, mimeType string) (string, error) {
+	// The resumable protocol declares the byte count up front, so it must be known.
+	if size <= 0 {
+		return "", fmt.Errorf("upload video: unknown size")
+	}
 	// Step 1: Start Resumable Upload
-	startURL := "https://generativelanguage.googleapis.com/upload/v1beta/files"
+	startURL := c.baseURL + "/upload/v1beta/files"
 
 	metaReqBody := []byte(`{"file": {"display_name": "form_check_video.mp4"}}`)
 	req1, err := http.NewRequestWithContext(ctx, "POST", startURL, bytes.NewReader(metaReqBody))
@@ -254,7 +272,7 @@ func (c *geminiClient) UploadVideo(ctx context.Context, video io.Reader, size in
 	req1.Header.Set("X-Goog-Upload-Protocol", "resumable")
 	req1.Header.Set("X-Goog-Upload-Command", "start")
 	req1.Header.Set("X-Goog-Upload-Header-Content-Length", fmt.Sprintf("%d", size))
-	req1.Header.Set("X-Goog-Upload-Header-Content-Type", "video/mp4")
+	req1.Header.Set("X-Goog-Upload-Header-Content-Type", mimeType)
 	req1.Header.Set("Content-Type", "application/json")
 
 	resp1, err := c.client.Do(req1)
@@ -278,7 +296,9 @@ func (c *geminiClient) UploadVideo(ctx context.Context, video io.Reader, size in
 	if err != nil {
 		return "", err
 	}
-	req2.Header.Set("Content-Length", fmt.Sprintf("%d", size))
+	// Go ignores a Content-Length header on requests; without this field a
+	// non-buffer body is sent chunked.
+	req2.ContentLength = size
 	req2.Header.Set("X-Goog-Upload-Offset", "0")
 	req2.Header.Set("X-Goog-Upload-Command", "upload, finalize")
 
@@ -310,7 +330,7 @@ func (c *geminiClient) UploadVideo(ctx context.Context, video io.Reader, size in
 
 	// Step 3: Poll for ACTIVE state
 	for i := 0; i < 20; i++ { // Poll up to 20 times (approx 1 minute)
-		pollURL := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/%s", fileName)
+		pollURL := fmt.Sprintf("%s/v1beta/%s", c.baseURL, fileName)
 		pReq, err := http.NewRequestWithContext(ctx, "GET", pollURL, nil)
 		if err != nil {
 			return "", err
@@ -321,7 +341,7 @@ func (c *geminiClient) UploadVideo(ctx context.Context, video io.Reader, size in
 		if err != nil {
 			return "", err
 		}
-		
+
 		var pRes struct {
 			State string `json:"state"`
 		}
@@ -338,21 +358,23 @@ func (c *geminiClient) UploadVideo(ctx context.Context, video io.Reader, size in
 			return "", fmt.Errorf("gemini video processing failed")
 		}
 
-		time.Sleep(3 * time.Second)
+		if err := sleepCtx(ctx, 3*time.Second); err != nil {
+			return "", err
+		}
 	}
 
 	return "", fmt.Errorf("timeout waiting for video to process")
 }
 
 // AnalyzeForm sends the processed video URI to Gemini to review form.
-func (c *geminiClient) AnalyzeForm(ctx context.Context, fileURI string) (string, error) {
+func (c *geminiClient) AnalyzeForm(ctx context.Context, fileURI, mimeType string) (string, error) {
 	reqBody := map[string]interface{}{
 		"contents": []map[string]interface{}{
 			{
 				"parts": []interface{}{
 					map[string]interface{}{
 						"fileData": map[string]interface{}{
-							"mimeType": "video/mp4",
+							"mimeType": mimeType,
 							"fileUri":  fileURI,
 						},
 					},

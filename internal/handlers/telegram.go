@@ -70,6 +70,9 @@ func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Cap the request body to guard against memory-exhaustion DoS (updates are a few KB).
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+
 	var update models.TelegramUpdate
 	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
 		h.logger.Error("telegram: failed to decode update", "error", err)
@@ -104,7 +107,7 @@ func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 	h.logger.Info("telegram: received message",
 		"update_id", update.UpdateID,
 		"chat_id", update.Message.Chat.ID,
-		"text", update.Message.Text,
+		"text_len", len(update.Message.Text), // length only: message content stays out of logs
 		"has_video", update.Message.Video != nil,
 	)
 
@@ -119,7 +122,8 @@ func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		if update.Message.Video.FileSize > maxVideoBytes {
 			go h.tgClient.SendMessage(context.Background(), chatID, "That video is larger than 20MB, which is the limit I can download. Please send a shorter clip.")
 		} else {
-			go h.handleVideoFormCheck(context.Background(), chatID, update.Message.Video.FileID)
+			v := update.Message.Video
+			go h.handleVideoFormCheck(context.Background(), chatID, v.FileID, v.MimeType, int64(v.FileSize))
 		}
 		w.WriteHeader(http.StatusOK)
 		return
@@ -129,7 +133,8 @@ func (h *TelegramHandler) HandleUpdate(w http.ResponseWriter, r *http.Request) {
 		if update.Message.Document.FileSize > maxVideoBytes {
 			go h.tgClient.SendMessage(context.Background(), chatID, "That video is larger than 20MB, which is the limit I can download. Please send a shorter clip.")
 		} else {
-			go h.handleVideoFormCheck(context.Background(), chatID, update.Message.Document.FileID)
+			d := update.Message.Document
+			go h.handleVideoFormCheck(context.Background(), chatID, d.FileID, d.MimeType, int64(d.FileSize))
 		}
 		w.WriteHeader(http.StatusOK)
 		return
@@ -192,7 +197,13 @@ func (h *TelegramHandler) handleCallbackQuery(ctx context.Context, cb *models.Te
 	}
 }
 
-func (h *TelegramHandler) handleVideoFormCheck(ctx context.Context, chatID int64, fileID string) {
+// handleVideoFormCheck streams a video from Telegram to Gemini for form feedback.
+// mimeType and declaredSize come from the Telegram message; the size is a
+// fallback for when the download response carries no Content-Length.
+func (h *TelegramHandler) handleVideoFormCheck(ctx context.Context, chatID int64, fileID, mimeType string, declaredSize int64) {
+	if mimeType == "" {
+		mimeType = "video/mp4"
+	}
 	h.tgClient.SendMessage(ctx, chatID, "Downloading video from Telegram...")
 
 	// Get file path from Telegram
@@ -211,11 +222,14 @@ func (h *TelegramHandler) handleVideoFormCheck(ctx context.Context, chatID int64
 		return
 	}
 	defer videoStream.Close()
+	if videoSize <= 0 {
+		videoSize = declaredSize
+	}
 
 	h.tgClient.SendMessage(ctx, chatID, "Streaming video to AI for analysis (this takes ~15 seconds)...")
 
 	// Upload to Gemini — bytes flow straight from the Telegram stream
-	fileURI, err := h.aiClient.UploadVideo(ctx, videoStream, videoSize)
+	fileURI, err := h.aiClient.UploadVideo(ctx, videoStream, videoSize, mimeType)
 	if err != nil {
 		h.logger.Error("failed to upload video to gemini", "error", err)
 		h.tgClient.SendMessage(ctx, chatID, "Failed to process video with AI.")
@@ -223,7 +237,7 @@ func (h *TelegramHandler) handleVideoFormCheck(ctx context.Context, chatID int64
 	}
 
 	// Analyze Form
-	feedback, err := h.aiClient.AnalyzeForm(ctx, fileURI)
+	feedback, err := h.aiClient.AnalyzeForm(ctx, fileURI, mimeType)
 	if err != nil {
 		h.logger.Error("failed to analyze form", "error", err)
 		h.tgClient.SendMessage(ctx, chatID, "Failed to generate form feedback.")

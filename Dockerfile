@@ -7,12 +7,12 @@ WORKDIR /app
 # Install ca-certificates so HTTPS fetches work during build
 RUN apk add --no-cache git ca-certificates
 
-# Copy ALL source first — go mod tidy needs to scan imports to know
-# which dependencies are actually used before it can fetch them.
-COPY . .
-
-# Fetch dependencies using the committed go.sum
+# Fetch dependencies first, from go.mod/go.sum only, so this layer stays
+# cached until dependencies change instead of on every source edit.
+COPY go.mod go.sum ./
 RUN go mod download
+
+COPY . .
 
 # Compile statically-linked binaries (no libc dependency) for both the
 # HTTP/publisher process and the standalone queue consumer.

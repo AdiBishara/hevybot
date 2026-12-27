@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -179,8 +181,8 @@ func (p *Processor) handleStats(ctx context.Context, chatID int64) {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("*Lifetime Stats*\n\nTotal Workouts: *%d*\nTotal Volume: *%.1f kg*\n\n", stats.TotalWorkouts, stats.TotalVolume))
 	b.WriteString("*Muscle Group Training Frequency:*\n")
-	for muscle, count := range stats.MuscleCounts {
-		if count > 0 {
+	for _, muscle := range slices.Sorted(maps.Keys(stats.MuscleCounts)) { // sorted: map order is random
+		if count := stats.MuscleCounts[muscle]; count > 0 {
 			b.WriteString(fmt.Sprintf("- %s: %d exercises logged\n", muscle, count))
 		}
 	}
@@ -251,7 +253,8 @@ func (p *Processor) handleMuscleGroup(ctx context.Context, chatID int64) {
 }
 
 func (p *Processor) handleFreeText(ctx context.Context, chatID int64, cmd string) {
-	p.logger.Info("routing free text to intent classifier", "text", cmd)
+	// Debug only: message content shows in local LOG_FORMAT=text runs, not production logs.
+	p.logger.Debug("routing free text to intent classifier", "text", cmd)
 
 	intent, err := p.aiClient.ClassifyIntent(ctx, cmd)
 	if err != nil {
@@ -271,8 +274,8 @@ func (p *Processor) handleFreeText(ctx context.Context, chatID int64, cmd string
 		stats, _ := p.store.GetStats(ctx)
 		if stats != nil {
 			hist.WriteString(fmt.Sprintf("Total Workouts: %d\nTotal Volume: %.1f kg\n", stats.TotalWorkouts, stats.TotalVolume))
-			for m, c := range stats.MuscleCounts {
-				if c > 0 {
+			for _, m := range slices.Sorted(maps.Keys(stats.MuscleCounts)) {
+				if c := stats.MuscleCounts[m]; c > 0 {
 					hist.WriteString(fmt.Sprintf("- %s exercises logged: %d\n", m, c))
 				}
 			}

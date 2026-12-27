@@ -1,18 +1,5 @@
 package models
 
-// HevyEventsResponse represents the top-level paginated payload from GET /v1/workouts/events.
-type HevyEventsResponse struct {
-	Page      int            `json:"page"`
-	PageCount int            `json:"page_count"`
-	Events    []WorkoutEvent `json:"events"`
-}
-
-// WorkoutEvent represents the wrapper around a single workout action.
-type WorkoutEvent struct {
-	Type    string       `json:"type"`    // e.g., "updated", "created"
-	Workout *HevyWorkout `json:"workout"` // Pointer handles potential nulls if an event lacks full data
-}
-
 // HevyWorkout represents the core workout payload.
 type HevyWorkout struct {
 	ID        string     `json:"id"`
@@ -102,8 +89,8 @@ type LifetimeStats struct {
 // TelegramUpdate represents the minimal structure of an inbound Telegram webhook payload.
 // Extended in Phase 4 when command parsing is added.
 type TelegramUpdate struct {
-	UpdateID      int                   `json:"update_id"`
-	Message       *TelegramMessage      `json:"message,omitempty"`
+	UpdateID      int                    `json:"update_id"`
+	Message       *TelegramMessage       `json:"message,omitempty"`
 	CallbackQuery *TelegramCallbackQuery `json:"callback_query,omitempty"`
 }
 

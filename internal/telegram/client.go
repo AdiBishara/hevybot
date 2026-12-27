@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -47,65 +49,92 @@ func NewTelegramClient(botToken string) Client {
 	}
 }
 
+// markdownV2Special lists the characters Telegram MarkdownV2 requires escaping.
+// (* is left alone on purpose: it is used for bold.)
+const markdownV2Special = "_~>#+-=|{}.!()[]"
+
 // sanitizeMarkdownV2 converts standard Gemini Markdown to Telegram MarkdownV2
 // and escapes all required Telegram formatting characters.
 func sanitizeMarkdownV2(text string) string {
 	// Convert markdown bullet points to unicode bullets so Telegram doesn't think they are bold tags
 	text = strings.ReplaceAll(text, "* ", "• ")
-	
+
 	// Convert Gemini's **bold** to Telegram's *bold*
 	text = strings.ReplaceAll(text, "**", "*")
-	
-	// Telegram MarkdownV2 requires escaping all of these characters
-	escapeChars := []string{"_", "~", ">", "#", "+", "-", "=", "|", "{", "}", ".", "!", "(", ")", "[", "]"}
-	for _, char := range escapeChars {
-		text = strings.ReplaceAll(text, char, "\\"+char)
+
+	for _, ch := range markdownV2Special {
+		text = strings.ReplaceAll(text, string(ch), `\`+string(ch))
 	}
 	return text
 }
 
-// SendMessage sends a text message to a specific Telegram chat, automatically chunking long messages.
-// It implements a strict MarkdownV2 parser and a plain-text fallback mechanism.
-func (c *tgClient) SendMessage(ctx context.Context, chatID int64, text string) error {
-	// Telegram limit is 4096. We use 4000 to be safe.
-	const maxLen = 4000
-	
-	sanitizedText := sanitizeMarkdownV2(text)
-	
-	runes := []rune(sanitizedText)
-	for i := 0; i < len(runes); i += maxLen {
-		end := i + maxLen
-		if end > len(runes) {
-			end = len(runes)
-		}
-		chunk := string(runes[i:end])
-		
-		err := c.sendChunk(ctx, chatID, chunk, "MarkdownV2")
-		if err != nil {
-			// Strict error logging and plain-text fallback
-			fmt.Printf("[ERROR] MarkdownV2 formatting broke Telegram: %v\n", err)
-			
-			// Extract the raw original chunk (unsanitized) for the fallback
-			rawRunes := []rune(text)
-			rawEnd := i + maxLen
-			if rawEnd > len(rawRunes) {
-				rawEnd = len(rawRunes)
+// splitMessage cuts raw text into pieces whose escaped (MarkdownV2) form fits in
+// maxLen runes, preferring to cut right after a newline so each message reads
+// naturally. Escaping adds at most one rune per special character, so those
+// count as 2; the estimate is never below the real escaped length.
+func splitMessage(text string, maxLen int) []string {
+	var chunks []string
+	runes := []rune(text)
+	for len(runes) > 0 {
+		end, cost, lastNL := 0, 0, -1
+		for end < len(runes) {
+			w := 1
+			if strings.ContainsRune(markdownV2Special, runes[end]) {
+				w = 2
 			}
-			rawChunk := string(rawRunes[i:rawEnd])
-			fallbackText := "I generated it, but the formatting broke, here is the raw text:\n\n" + rawChunk
-			
-			// Retry with plain text (parse_mode = "")
-			fallbackErr := c.sendChunk(ctx, chatID, fallbackText, "")
-			if fallbackErr != nil {
-				return fmt.Errorf("fallback also failed: %w", fallbackErr)
+			if cost+w > maxLen {
+				break
+			}
+			cost += w
+			if runes[end] == '\n' {
+				lastNL = end
+			}
+			end++
+		}
+		if end < len(runes) && lastNL > 0 {
+			end = lastNL + 1
+		}
+		chunks = append(chunks, string(runes[:end]))
+		runes = runes[end:]
+	}
+	return chunks
+}
+
+// SendMessage sends text to a chat as one or more messages, in order.
+// Each piece is sent as MarkdownV2; if Telegram rejects the formatting, that
+// same piece is re-sent as plain text.
+func (c *tgClient) SendMessage(ctx context.Context, chatID int64, text string) error {
+	// Telegram limit is 4096; 4000 leaves room for the fallback prefix below.
+	const maxLen = 4000
+
+	for _, chunk := range splitMessage(text, maxLen) {
+		if err := c.sendChunk(ctx, chatID, sanitizeMarkdownV2(chunk), "MarkdownV2"); err != nil {
+			fmt.Printf("[ERROR] MarkdownV2 formatting broke Telegram: %v\n", err)
+			fallback := "I generated it, but the formatting broke, here is the raw text:\n\n" + chunk
+			if err := c.sendChunk(ctx, chatID, fallback, ""); err != nil {
+				return fmt.Errorf("fallback also failed: %w", err)
 			}
 		}
 	}
 	return nil
 }
 
+// do sends req and strips the bot token from transport errors: Go's *url.Error
+// embeds the full request URL, and every Telegram URL contains the token.
+func (c *tgClient) do(hc *http.Client, req *http.Request) (*http.Response, error) {
+	resp, err := hc.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			ue.URL = strings.ReplaceAll(ue.URL, c.botToken, "<redacted>")
+		}
+		return nil, err
+	}
+	return resp, nil
+}
+
 func (c *tgClient) sendChunk(ctx context.Context, chatID int64, text string, parseMode string) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", c.botToken)
+	url := fmt.Sprintf("%s/bot%s/sendMessage", c.baseURL, c.botToken)
 
 	reqBody := map[string]interface{}{
 		"chat_id": chatID,
@@ -126,7 +155,7 @@ func (c *tgClient) sendChunk(ctx context.Context, chatID int64, text string, par
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(c.client, req)
 	if err != nil {
 		return err
 	}
@@ -142,7 +171,7 @@ func (c *tgClient) sendChunk(ctx context.Context, chatID int64, text string, par
 
 // SendKeyboard sends a text message with an inline keyboard to a specific Telegram chat.
 func (c *tgClient) SendKeyboard(ctx context.Context, chatID int64, text string, keyboard interface{}) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", c.botToken)
+	url := fmt.Sprintf("%s/bot%s/sendMessage", c.baseURL, c.botToken)
 
 	reqBody := map[string]interface{}{
 		"chat_id":      chatID,
@@ -162,7 +191,7 @@ func (c *tgClient) SendKeyboard(ctx context.Context, chatID int64, text string, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(c.client, req)
 	if err != nil {
 		return err
 	}
@@ -178,7 +207,7 @@ func (c *tgClient) SendKeyboard(ctx context.Context, chatID int64, text string, 
 
 // AnswerCallbackQuery sends a request to Telegram to stop the loading spinner on an inline button.
 func (c *tgClient) AnswerCallbackQuery(ctx context.Context, callbackQueryID string) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/answerCallbackQuery", c.botToken)
+	url := fmt.Sprintf("%s/bot%s/answerCallbackQuery", c.baseURL, c.botToken)
 
 	reqBody := map[string]interface{}{
 		"callback_query_id": callbackQueryID,
@@ -195,7 +224,7 @@ func (c *tgClient) AnswerCallbackQuery(ctx context.Context, callbackQueryID stri
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(c.client, req)
 	if err != nil {
 		return err
 	}
@@ -211,7 +240,7 @@ func (c *tgClient) AnswerCallbackQuery(ctx context.Context, callbackQueryID stri
 
 // SetMyCommands sets the list of the bot's commands for the Telegram menu.
 func (c *tgClient) SetMyCommands(ctx context.Context, commands []models.BotCommand) error {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/setMyCommands", c.botToken)
+	url := fmt.Sprintf("%s/bot%s/setMyCommands", c.baseURL, c.botToken)
 
 	reqBody := map[string]interface{}{
 		"commands": commands,
@@ -228,7 +257,7 @@ func (c *tgClient) SetMyCommands(ctx context.Context, commands []models.BotComma
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(c.client, req)
 	if err != nil {
 		return err
 	}
@@ -244,14 +273,14 @@ func (c *tgClient) SetMyCommands(ctx context.Context, commands []models.BotComma
 
 // GetFileURL queries Telegram for the temporary file path of an uploaded file.
 func (c *tgClient) GetFileURL(ctx context.Context, fileID string) (string, error) {
-	url := fmt.Sprintf("https://api.telegram.org/bot%s/getFile?file_id=%s", c.botToken, fileID)
+	url := fmt.Sprintf("%s/bot%s/getFile?file_id=%s", c.baseURL, c.botToken, fileID)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return "", err
 	}
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(c.client, req)
 	if err != nil {
 		return "", err
 	}
@@ -283,7 +312,7 @@ func (c *tgClient) GetFileURL(ctx context.Context, fileID string) (string, error
 // The caller MUST close the returned ReadCloser when done.
 // Note: Telegram imposes a 20MB limit for bot downloads via this method.
 func (c *tgClient) DownloadFile(ctx context.Context, filePath string) (io.ReadCloser, int64, error) {
-	url := fmt.Sprintf("https://api.telegram.org/file/bot%s/%s", c.botToken, filePath)
+	url := fmt.Sprintf("%s/file/bot%s/%s", c.baseURL, c.botToken, filePath)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -293,7 +322,7 @@ func (c *tgClient) DownloadFile(ctx context.Context, filePath string) (io.ReadCl
 	// No client-level timeout: the stream is consumed by the caller at its own
 	// pace (e.g. piped into a Gemini upload). Cancellation is driven by ctx.
 	dlClient := &http.Client{}
-	resp, err := dlClient.Do(req)
+	resp, err := c.do(dlClient, req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -321,7 +350,7 @@ func (c *tgClient) postForMessageID(ctx context.Context, method string, body map
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(c.client, req)
 	if err != nil {
 		return 0, err
 	}

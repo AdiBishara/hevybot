@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -121,5 +122,64 @@ func TestEditMessageReplyMarkup(t *testing.T) {
 	}
 	if gotBody["chat_id"].(float64) != 99 {
 		t.Errorf("expected chat_id 99, got %v", gotBody["chat_id"])
+	}
+}
+
+// Regression: the plain-text fallback used to slice the raw text with offsets
+// from the escaped text and panicked once escaping made it longer.
+func TestSendMessage_LongFallbackNoPanic(t *testing.T) {
+	var plain []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, md := body["parse_mode"]; md {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		plain = append(plain, body["text"].(string))
+	}))
+	defer srv.Close()
+
+	text := strings.Repeat("a.", 3000) // 6000 runes raw, 9000 escaped
+	if err := newTestClient(srv.URL).SendMessage(context.Background(), 1, text); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	var got strings.Builder
+	for _, p := range plain {
+		got.WriteString(strings.TrimPrefix(p, "I generated it, but the formatting broke, here is the raw text:\n\n"))
+	}
+	if got.String() != text {
+		t.Errorf("fallback pieces don't reassemble the original text")
+	}
+}
+
+func TestSplitMessage(t *testing.T) {
+	text := strings.Repeat("line with dots... (and parens)\n", 400)
+	chunks := splitMessage(text, 1000)
+	if strings.Join(chunks, "") != text {
+		t.Fatal("chunks don't reassemble the original")
+	}
+	for i, c := range chunks {
+		if n := len([]rune(sanitizeMarkdownV2(c))); n > 1000 {
+			t.Errorf("chunk %d escapes to %d runes, over the limit", i, n)
+		}
+		if i < len(chunks)-1 && !strings.HasSuffix(c, "\n") {
+			t.Errorf("chunk %d not cut at a line break", i)
+		}
+	}
+}
+
+func TestTransportErrorRedactsToken(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	base := srv.URL
+	srv.Close() // connection refused from here on
+
+	c := &tgClient{botToken: "SECRET-TOKEN-123", baseURL: base, client: &http.Client{Timeout: time.Second}}
+	err := c.SendMessage(context.Background(), 1, "hi")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if strings.Contains(err.Error(), "SECRET-TOKEN-123") {
+		t.Errorf("token leaked in error: %v", err)
 	}
 }

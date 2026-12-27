@@ -37,6 +37,14 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Without these secrets the webhooks accept requests from anyone.
+	if cfg.HevyWebhookSecret == "" {
+		logger.Warn("HEVY_WEBHOOK_SECRET not set — /webhooks/hevy accepts unsigned requests from anyone")
+	}
+	if cfg.TelegramWebhookSecret == "" {
+		logger.Warn("TELEGRAM_WEBHOOK_SECRET not set — /webhooks/telegram accepts requests from anyone")
+	}
+
 	// ── Database Init & Migrations ──
 	if err := db.RunMigrations(context.Background(), cfg.TursoDBURL, cfg.TursoAuthToken); err != nil {
 		logger.Error("failed to run database migrations", "error", err)
@@ -107,10 +115,10 @@ func main() {
 	r := chi.NewRouter()
 
 	// Global middleware
-	r.Use(middleware.RequestID)        // Injects X-Request-Id for tracing
-	r.Use(middleware.RealIP)           // Reads X-Forwarded-For (set by Koyeb's proxy)
-	r.Use(middleware.Logger)           // Structured access log per request
-	r.Use(middleware.Recoverer)        // Catches panics, returns 500, logs stack trace
+	r.Use(middleware.RequestID)                 // Injects X-Request-Id for tracing
+	r.Use(middleware.RealIP)                    // Reads X-Forwarded-For (set by Koyeb's proxy)
+	r.Use(middleware.Logger)                    // Structured access log per request
+	r.Use(middleware.Recoverer)                 // Catches panics, returns 500, logs stack trace
 	r.Use(middleware.Timeout(10 * time.Second)) // Hard deadline per request
 
 	// Health-check — required by Koyeb's readiness probe

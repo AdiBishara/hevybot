@@ -5,13 +5,16 @@ import (
 	"log/slog"
 	"os"
 
+	"github.com/joho/godotenv"
+
 	"github.com/AdiBishara/hevybot/internal/config"
 	"github.com/AdiBishara/hevybot/internal/db"
 	"github.com/AdiBishara/hevybot/internal/sync"
 )
 
-
 func main() {
+	_ = godotenv.Load() // local .env, same as cmd/bot and cmd/worker
+
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	slog.SetDefault(logger)
 
@@ -21,6 +24,10 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("failed to load config", "error", err)
+		os.Exit(1)
+	}
+	if cfg.HevyAPIKey == "" {
+		logger.Error("HEVY_API_KEY is required for the backfill")
 		os.Exit(1)
 	}
 

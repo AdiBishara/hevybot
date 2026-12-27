@@ -183,6 +183,9 @@ func (b *RedisBroker) process(ctx context.Context, msg redis.XMessage, handler H
 		return
 	}
 
+	release := b.holdLease(ctx, msg.ID)
+	defer release()
+
 	var lastErr error
 	for attempt := 1; attempt <= b.maxRetries; attempt++ {
 		if lastErr = handler(ctx, job); lastErr == nil {
@@ -203,10 +206,44 @@ func (b *RedisBroker) process(ctx context.Context, msg redis.XMessage, handler H
 	b.ack(ctx, msg.ID)
 }
 
+// reclaimIdle is how long a delivered message must sit untouched before any
+// consumer may take it back. Running jobs renew their lease well within it.
+const reclaimIdle = 60 * time.Second
+
+// holdLease keeps a running job's message "fresh" until release is called.
+// Re-claiming the message for ourselves resets its idle time in Redis, so
+// reclaimLoop — in this process or another worker — won't start a second copy
+// of a job that is still working. If this process dies, renewals stop, the
+// lease lapses after reclaimIdle, and the job is recovered as before.
+func (b *RedisBroker) holdLease(ctx context.Context, id string) (release func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		t := time.NewTicker(reclaimIdle / 3)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				err := b.rdb.XClaimJustID(ctx, &redis.XClaimArgs{
+					Stream:   StreamJobs,
+					Group:    GroupName,
+					Consumer: b.consumerName,
+					Messages: []string{id},
+				}).Err()
+				if err != nil && ctx.Err() == nil {
+					b.logger.Warn("queue: lease renewal failed", "id", id, "error", err)
+				}
+			}
+		}
+	}()
+	return cancel
+}
+
 // reclaimLoop periodically claims messages that were delivered but never acked
 // (e.g. their worker crashed) and re-processes them.
 func (b *RedisBroker) reclaimLoop(ctx context.Context, handler Handler) {
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(reclaimIdle)
 	defer ticker.Stop()
 	for {
 		select {
@@ -217,7 +254,7 @@ func (b *RedisBroker) reclaimLoop(ctx context.Context, handler Handler) {
 				Stream:   StreamJobs,
 				Group:    GroupName,
 				Consumer: b.consumerName,
-				MinIdle:  60 * time.Second,
+				MinIdle:  reclaimIdle,
 				Start:    "0",
 				Count:    10,
 			}).Result()

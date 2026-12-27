@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
+	"sort"
 
-	_ "github.com/tursodatabase/libsql-client-go/libsql"
 	"github.com/AdiBishara/hevybot/internal/models"
+	"github.com/tursodatabase/libsql-client-go/libsql"
 )
 
 // Store defines the interface for database operations.
@@ -23,19 +25,28 @@ type tursoStore struct {
 	db *sql.DB
 }
 
-// NewTursoStore connects to the Turso database and returns a Store implementation.
-func NewTursoStore(dbURL, authToken string) (Store, error) {
-	url := fmt.Sprintf("%s?authToken=%s", dbURL, authToken)
-	db, err := sql.Open("libsql", url)
+// open connects to Turso. The token goes in as a connector option, not in the
+// URL, so it can't leak through connection errors that echo the URL.
+func open(dbURL, authToken string) (*sql.DB, error) {
+	connector, err := libsql.NewConnector(dbURL, libsql.WithAuthToken(authToken))
 	if err != nil {
 		return nil, err
 	}
-	
+	return sql.OpenDB(connector), nil
+}
+
+// NewTursoStore connects to the Turso database and returns a Store implementation.
+func NewTursoStore(dbURL, authToken string) (Store, error) {
+	db, err := open(dbURL, authToken)
+	if err != nil {
+		return nil, err
+	}
+
 	// Ping ensures the connection parameters are correct right away.
 	if err := db.Ping(); err != nil {
 		return nil, fmt.Errorf("ping failed: %w", err)
 	}
-	
+
 	return &tursoStore{db: db}, nil
 }
 
@@ -101,14 +112,20 @@ func (s *tursoStore) SaveWorkout(ctx context.Context, w *models.UnifiedWorkout) 
 				return fmt.Errorf("upsert set: %w", err)
 			}
 		}
-		
+
 		// Clean up any trailing sets that might have been deleted
 		if _, err := tx.ExecContext(ctx, "DELETE FROM sets WHERE exercise_id = ? AND idx >= ?", exID, len(ex.Sets)); err != nil {
 			return fmt.Errorf("cleanup sets: %w", err)
 		}
 	}
 
-	// Clean up any trailing exercises that might have been deleted
+	// Clean up trailing exercises that were deleted from the workout. Their sets
+	// go first, while the exercise rows still exist to find them by; foreign-key
+	// cascades aren't enforced, so skipping this leaves orphan sets that still
+	// count toward lifetime volume.
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sets WHERE exercise_id IN (SELECT id FROM exercises WHERE workout_id = ? AND idx >= ?)", w.ID, len(w.Exercises)); err != nil {
+		return fmt.Errorf("cleanup sets of removed exercises: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM exercises WHERE workout_id = ? AND idx >= ?", w.ID, len(w.Exercises)); err != nil {
 		return fmt.Errorf("cleanup exercises: %w", err)
 	}
@@ -169,17 +186,19 @@ func (s *tursoStore) GetLastWorkoutDetailed(ctx context.Context) (*models.LastWo
 		stats.Sets = int(sets.Int64)
 	}
 
-	// Get Exercise List with Max Weight and Reps
-	rows, err := s.db.QueryContext(ctx, "SELECT e.title, MAX(s.weight_kg), MAX(s.reps) FROM exercises e LEFT JOIN sets s ON e.id = s.exercise_id WHERE e.workout_id = ? GROUP BY e.id ORDER BY e.idx ASC", id)
+	// Get each exercise's top set: the heaviest weight and the reps done at it.
+	// SQLite rule: with a single MAX() in the query, bare columns (s.reps) are
+	// taken from the row that holds the max, so weight and reps belong together.
+	rows, err := s.db.QueryContext(ctx, "SELECT e.title, MAX(s.weight_kg), s.reps FROM exercises e LEFT JOIN sets s ON e.id = s.exercise_id WHERE e.workout_id = ? GROUP BY e.id ORDER BY e.idx ASC", id)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var exTitle string
-			var maxWeight sql.NullFloat64
-			var maxReps sql.NullInt64
-			if err := rows.Scan(&exTitle, &maxWeight, &maxReps); err == nil {
-				if maxWeight.Valid && maxWeight.Float64 > 0 && maxReps.Valid {
-					stats.Exercises = append(stats.Exercises, fmt.Sprintf("%s (Max: %.1f kg x %d reps)", exTitle, maxWeight.Float64, maxReps.Int64))
+			var topWeight sql.NullFloat64
+			var topReps sql.NullInt64
+			if err := rows.Scan(&exTitle, &topWeight, &topReps); err == nil {
+				if topWeight.Valid && topWeight.Float64 > 0 && topReps.Valid {
+					stats.Exercises = append(stats.Exercises, fmt.Sprintf("%s (Top set: %.1f kg x %d reps)", exTitle, topWeight.Float64, topReps.Int64))
 				} else {
 					stats.Exercises = append(stats.Exercises, exTitle)
 				}
@@ -238,13 +257,32 @@ func (s *tursoStore) GetRecentWorkoutsDetailed(ctx context.Context, limit int) (
 	return workouts, nil
 }
 
-var muscleKeywords = map[string][]string{
-	"Chest":     {"%bench press%", "%fly%", "%push up%", "%push-up%", "%pec%", "%chest press%", "%pullover%"},
-	"Back":      {"%pull up%", "%pull-up%", "%row%", "%lat %", "%pulldown%", "%deadlift%", "%shrug%", "%chin up%"},
-	"Legs":      {"%squat%", "%leg press%", "%leg extension%", "%leg curl%", "%calf%", "%lunge%", "%rdl%", "%romanian%", "%hip thrust%"},
-	"Arms":      {"%bicep curl%", "%hammer curl%", "%preacher curl%", "%tricep%", "%triceps%", "%pushdown%", "%skullcrusher%", "%french press%"},
-	"Shoulders": {"%overhead press%", "%military press%", "%lateral raise%", "%front raise%", "%face pull%", "%delt%"},
-	"Core":      {"%crunch%", "%plank%", "%sit up%", "%leg raise%", "%ab%", "%russian twist%"},
+// muscleGroups assigns each exercise title to exactly one muscle group. Groups
+// are checked in order and the first match wins, which settles overlaps on
+// purpose: "Romanian Deadlift" is Legs (before Back's "deadlift"), "Leg Raise"
+// is Core, "Rear Delt Fly" is Shoulders (before Chest's "fly"). Every pattern
+// starts at a word boundary, so short words don't match inside longer ones
+// ("ab" in "Cable", "lat" in "Lateral").
+var muscleGroups = []struct {
+	name string
+	re   *regexp.Regexp
+}{
+	{"Core", regexp.MustCompile(`(?i)\b(crunch|plank|sit[- ]?up|leg raise|abs?\b|russian twist)`)},
+	{"Shoulders", regexp.MustCompile(`(?i)\b(overhead press|military press|lateral raise|front raise|face pull|delt)`)},
+	{"Legs", regexp.MustCompile(`(?i)\b(squat|leg press|leg extension|leg curl|calf|lunge|rdl|romanian|stiff[- ]?leg|hip thrust)`)},
+	{"Back", regexp.MustCompile(`(?i)\b(pull[- ]?up|row|lat\b|pulldown|deadlift|shrug|chin[- ]?up)`)},
+	{"Arms", regexp.MustCompile(`(?i)\b(bicep curl|hammer curl|preacher curl|tricep|pushdown|skull ?crusher|french press)`)},
+	{"Chest", regexp.MustCompile(`(?i)\b(bench press|fly|push[- ]?up|pec|chest press|pullover)`)},
+}
+
+// muscleGroupOf returns the muscle group for an exercise title, or "" if none matches.
+func muscleGroupOf(title string) string {
+	for _, g := range muscleGroups {
+		if g.re.MatchString(title) {
+			return g.name
+		}
+	}
+	return ""
 }
 
 // GetStats returns the total number of workouts, volume, and a breakdown per muscle group.
@@ -264,50 +302,45 @@ func (s *tursoStore) GetStats(ctx context.Context) (*models.LifetimeStats, error
 	}
 	stats.TotalVolume = totalWeight.Float64
 
-	for muscle, keywords := range muscleKeywords {
-		query := "SELECT COUNT(e.id) FROM exercises e WHERE "
-		args := []interface{}{}
-		for i, kw := range keywords {
-			if i > 0 {
-				query += " OR "
-			}
-			query += "e.title LIKE ?"
-			args = append(args, kw)
+	rows, err := s.db.QueryContext(ctx, "SELECT title, COUNT(*) FROM exercises GROUP BY title")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var title string
+		var n int
+		if err := rows.Scan(&title, &n); err != nil {
+			return nil, err
 		}
-		var count int
-		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&count); err == nil {
-			stats.MuscleCounts[muscle] = count
+		if m := muscleGroupOf(title); m != "" {
+			stats.MuscleCounts[m] += n
 		}
 	}
 
-	return &stats, nil
+	return &stats, rows.Err()
 }
 
 // GetMuscleGroup1RM calculates the max 1RM for each exercise in a muscle group using the Epley formula.
 func (s *tursoStore) GetMuscleGroup1RM(ctx context.Context, muscle string) ([]models.Exercise1RM, error) {
-	likeClauses, ok := muscleKeywords[muscle]
-	if !ok {
+	known := false
+	for _, g := range muscleGroups {
+		known = known || g.name == muscle
+	}
+	if !known {
 		return nil, fmt.Errorf("unknown muscle group: %s", muscle)
 	}
 
 	// Filter reps <= 15 for 1RM calculation to prevent Epley formula from overstating strength on high-rep sets.
 	// But still capture max_weight regardless of reps.
-	query := `SELECT e.title, 
-	          MAX(CASE WHEN s.reps <= 15 THEN s.weight_kg * (1.0 + (s.reps / 30.0)) ELSE NULL END) as one_rm,
-	          MAX(s.weight_kg) as max_weight 
-	          FROM sets s JOIN exercises e ON s.exercise_id = e.id 
-	          WHERE s.weight_kg IS NOT NULL AND s.reps IS NOT NULL AND (`
-	args := []interface{}{}
-	for i, clause := range likeClauses {
-		if i > 0 {
-			query += " OR "
-		}
-		query += "e.title LIKE ?"
-		args = append(args, clause)
-	}
-	query += ") GROUP BY e.title ORDER BY one_rm DESC"
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	// ponytail: aggregates every exercise title and filters by muscle in Go; fine for one
+	// person's history, move the filter into SQL if titles ever reach the tens of thousands.
+	rows, err := s.db.QueryContext(ctx, `SELECT e.title,
+	          MAX(CASE WHEN s.reps <= 15 THEN s.weight_kg * (1.0 + (s.reps / 30.0)) ELSE NULL END),
+	          MAX(s.weight_kg)
+	          FROM sets s JOIN exercises e ON s.exercise_id = e.id
+	          WHERE s.weight_kg IS NOT NULL AND s.reps IS NOT NULL
+	          GROUP BY e.title`)
 	if err != nil {
 		return nil, err
 	}
@@ -321,10 +354,14 @@ func (s *tursoStore) GetMuscleGroup1RM(ctx context.Context, muscle string) ([]mo
 		if err := rows.Scan(&rm.Title, &valRM, &valMax); err != nil {
 			return nil, err
 		}
+		if muscleGroupOf(rm.Title) != muscle {
+			continue
+		}
 		rm.OneRM = valRM.Float64
 		rm.MaxWeight = valMax.Float64
 		results = append(results, rm)
 	}
+	sort.Slice(results, func(i, j int) bool { return results[i].OneRM > results[j].OneRM })
 
-	return results, nil
+	return results, rows.Err()
 }
